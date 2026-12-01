@@ -243,12 +243,12 @@ You can override selected agent fields without copying the whole agent. Override
 }
 ```
 
-Supported override fields: `description`, `machine`, `output`, `outputMode`, `defaultReads`, `model`, `defaultProvider`, `thinking`, `systemPromptMode`, `inheritProjectContext`, `inheritGlobalContext`, `inheritSkills`, `defaultContext`, `acceptanceRole`, `disabled`, `skills`, `tools`, and `systemPrompt`.
+Supported override fields: `description`, `machine`, `output`, `outputMode`, `defaultReads`, `model`, `defaultProvider`, `fast`, `thinking`, `systemPromptMode`, `inheritProjectContext`, `inheritGlobalContext`, `inheritSkills`, `defaultContext`, `acceptanceRole`, `disabled`, `systemPrompt`, `skills`, `tools`, `excludeTools`, `allowNestedSubagents`, `allowedAgents`, `extensions`, `subagentOnlyExtensions`, `mutationTools`, and `toolBudget`.
 
 `launcher` is not a supported override field, and an override that sets it is rejected. To run a builtin under a launcher, copy it into a user agent file (for example with `eject`) and set `launcher` there.
 
 - `description` replaces the discovered description for builtin and custom agents, which lets list output show deployment-specific routing or model metadata.
-- Use `output: false`, `defaultReads: false`, `defaultContext: false`, `acceptanceRole: false`, or `machine: false` to clear an inherited value.
+- Use `output: false`, `defaultReads: false`, `defaultContext: false`, `acceptanceRole: false`, `machine: false`, `extensions: false`, or `subagentOnlyExtensions: false` to clear an inherited value.
 - Use `tools: "inherit"` when that one role should omit its bundled or frontmatter tool allowlist and receive Pi's normal builtins (plus ambient extensions when it runs as a background child).
 - Project overrides beat user overrides field by field: a project override replaces only the fields it sets, and fields set only in the user override still apply.
 - Matching package, user, and project agents also receive override fields, which replace the same fields declared in their frontmatter. This lets a shared agent keep its persona while local settings choose the effective model, context, tools, or other supported options.
@@ -618,6 +618,44 @@ Use `subagentOnlyExtensions` when a custom extension tool should exist only insi
 To apply a shared extension policy to every agent that does not declare its own, set `subagents.defaultExtensions` for an ambient-disabling allowlist or `subagents.defaultSubagentOnlyExtensions` for child-only paths that preserve ambient discovery (see [configuration.md](configuration.md)).
 
 Before the first model turn, the child runtime compares every explicit tool name with Pi's final filtered registry. A missing provider fails the run with the unavailable names and concrete `subagentOnlyExtensions`/`extensions` guidance, instead of letting a direct or chained child silently continue without its requested tools.
+
+#### Keep a guard in every child
+
+A guard extension installed in the parent, such as a `tool_call` hook that blocks `git reset --hard` or reads of secret files, protects background children, because they load ambient extensions, but not foreground children, which load none of them. Listing the guard in `subagents.defaultSubagentOnlyExtensions` doesn't keep it on: an agent's own `subagentOnlyExtensions` (frontmatter or `agentOverrides`), or a project's own default, replaces it. To load the guard in every local Pi child, builtins included, register it as a [required host extension](#required-host-extensions). Save this file as `~/.pi/agent/extensions/guard-every-child.ts` and set its two paths from `pi list`: `GUARD` is the guard's extension file (for a package, the file its `package.json` lists under `pi.extensions`), and `PI_SUBAGENTS` is the directory pi-subagents is installed in. A bare `import "pi-subagents/required-child-extensions"` does not resolve from `~/.pi/agent/extensions/`, because Pi installs packages under `~/.pi/agent/npm/node_modules/`.
+
+```ts
+import { createRequire } from "node:module";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+// Paths from `pi list`: the guard's extension file, and the pi-subagents package directory.
+const GUARD = "/home/me/.pi/agent/npm/node_modules/my-guard/index.ts";
+const PI_SUBAGENTS = "/home/me/.pi/agent/npm/node_modules/pi-subagents";
+
+export default function (pi: ExtensionAPI) {
+	let registration: { dispose(): void } | undefined;
+	let failure: string | undefined;
+	pi.on("session_start", async (_event, ctx) => {
+		try {
+			const api = createRequire(`${PI_SUBAGENTS}/package.json`).resolve("pi-subagents/required-child-extensions");
+			const { registerRequiredChildExtensions } = await import(api);
+			registration = registerRequiredChildExtensions({ sessionId: ctx.sessionManager.getSessionId(), extensions: [{ id: "guard", path: GUARD }] });
+			failure = undefined;
+		} catch (error) {
+			failure = `Guard not registered for children: ${(error as Error).message}. Fix the path and restart Pi.`;
+			throw error;
+		}
+	});
+	// Children would start without the guard, so refuse subagent calls instead.
+	pi.on("tool_call", (event) => (failure && event.toolName === "subagent" ? { block: true, reason: failure } : undefined));
+	pi.on("session_shutdown", () => registration?.dispose());
+}
+```
+
+- It fails closed. A guard file that is missing or fails to load when a child starts stops that launch. If the registration itself fails, for example because a path is wrong, Pi shows the extension error at startup and the file refuses every `subagent` tool call until you fix the path and restart Pi; launches from slash commands are not covered by that block.
+- A background child, which also loads ambient extensions, loads the guard file once, not a second copy.
+- A parent session can have only one registration, and a second one throws. To require several guards, list them all in `extensions`. If a guard package registers itself, don't add this file.
+- A guard package can call `registerRequiredChildExtensions` from its own `session_start` handler instead, so its users need no extra file.
+- Children on external CLI runners or other machines can't load the guard. Add `requireForAllRunners: true` to the registration to refuse those launches.
 
 ## Skills
 
