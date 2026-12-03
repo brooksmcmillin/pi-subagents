@@ -3,7 +3,7 @@ import type { ArtifactPaths, SubagentState, Usage, WaitCompletion, WaitCompletio
 import { isStorageAccessError } from "../../shared/utils.ts";
 import type { AsyncRunSummary } from "./async-status.ts";
 import { readCompletionReplay, writeCompletionReplay } from "./completion-replay.ts";
-import { fallbackResultPayloadPathForSessionRun, resultFilePath, resultPayloadMatchesSessionRun, resultPayloadPathForSessionRun } from "./result-files.ts";
+import { resultPayloadFileForSessionRun, resultFilePath, resultPayloadMatchesSessionRun, resultPayloadPathForSessionRun } from "./result-files.ts";
 import { parseWorkflowChildSummary } from "../../workflows/workflow-child-summary.ts";
 import { projectTimeoutRecovery } from "../shared/mutation-evidence.ts";
 
@@ -48,8 +48,15 @@ function waitResultPayloadCandidate(resultsDir: string, run: AsyncRunSummary): s
 		return indexedPath ?? publicPath;
 	} catch (error) {
 		if (!isStorageAccessError(error)) throw error;
-		const pendingPath = fallbackResultPayloadPathForSessionRun(resultsDir, run.sessionId, run.id);
-		return pendingPath ?? publicPath;
+		const candidate = resultPayloadFileForSessionRun(resultsDir, run.sessionId, run.id);
+		if (candidate && candidate !== publicPath) {
+			try {
+				if (readWaitResultPayload(candidate, run)) return candidate;
+			} catch (readError) {
+				if (errorCode(readError) !== "ENOENT") throw readError;
+			}
+		}
+		return publicPath;
 	}
 }
 
