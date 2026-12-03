@@ -16,7 +16,9 @@ import { cleanupSessionResources, registerSessionResourceCleanup } from "@earend
 import type { ExtensionAPI, ExtensionContext, ToolCallEvent, ToolCallEventResult, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { CHILD_COMMAND_TOOL, createChildCommandRuntime } from "./child-commands.ts";
 import { supervisorChannelDir } from "./child-tool-plan.ts";
+import { installChildFastMode } from "./child-fast-mode.ts";
 import { pinChildCacheRetention } from "../../shared/child-cache-retention.ts";
+import { assertChildThinkingApplied } from "../../shared/child-strict-thinking.ts";
 import { parseAcceptanceReport } from "./acceptance.ts";
 import { getAgentDir, PI_CODING_AGENT_PACKAGE_ROOT_ENV } from "../../shared/utils.ts";
 import { resolvePackageSubpath } from "../background/runner-aliases.ts";
@@ -582,7 +584,7 @@ export function createDefaultChildSessionFactory(options: DefaultChildSessionFac
 				noContextFiles: launch.noContextFiles,
 				additionalExtensionPaths: builtinMcp ? [...launch.extensionPaths, "builtin:mcp"] : launch.extensionPaths,
 				extensionFactories: [...launch.hooks, ...(commands ? [{ name: "pi-subagents:commands", factory: (api: ExtensionAPI) => {
-					api.registerTool(commands.wrap(pi.createBashTool(launch.cwd, { commandPrefix: settingsManager.getShellCommandPrefix(), shellPath: settingsManager.getShellPath() }) as unknown as ToolDefinition));
+					api.registerTool(commands.wrap(pi.createBashTool(launch.cwd, { commandPrefix: settingsManager.getShellCommandPrefix(), shellPath: settingsManager.getShellPath() }) as ToolDefinition));
 					api.registerTool(commands.tool());
 				} }] : []), ...codemode, ...(builtinMcp ? [builtinMcp] : [])],
 				extensionsOverride: (result) => orderChildPromptHooks(prioritizeChildCommandRuntime(result)),
@@ -674,6 +676,8 @@ export function createDefaultChildSessionFactory(options: DefaultChildSessionFac
 				const requiredStartupErrors: string[] = [];
 				let binding = true;
 				try {
+					assertChildThinkingApplied({ requested: resolvedModel?.thinkingLevel, session });
+					if (launch.runtime.fast) installChildFastMode(session, modelRuntime);
 					await session.bindExtensions({
 						mode: "print",
 						onError: (error) => {
@@ -767,7 +771,7 @@ export function createDefaultChildSessionFactory(options: DefaultChildSessionFac
 							session.agent.followUp = rejectQueuedGuidance;
 						}
 					}
-					listener(event as unknown as ChildSessionEvent);
+					listener(event as ChildSessionEvent);
 				}),
 				prompt: (text) => session.prompt(text),
 				...(commands ? { finishCommands: () => commands.finish() } : {}),

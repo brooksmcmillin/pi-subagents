@@ -287,6 +287,7 @@ export function collectFleetSnapshot(
 				entryLimit: MAX_FLEET_HISTORY_CANDIDATES,
 				resultsDir: options.resultsDir ?? DIRS.results,
 				reconcile: false,
+				includeNested: false,
 				onCorruptStatus: (warning) => reportSessionWarning(state, warning),
 			}).filter((run) => !trackedIds.has(run.id));
 			runs = [...trackedRuns, ...history];
@@ -1382,7 +1383,7 @@ export class SubagentFleetComponent implements Component, Focusable {
 					? this.theme.fg("accent", line)
 					: /^(Output|Session|Transcript file|Artifacts):/.test(line)
 						? this.theme.fg("muted", line)
-						: line.startsWith('Transcript preview warning:')
+						: line.startsWith("Transcript preview warning:")
 							? this.theme.fg("warning", line)
 							: line;
 			const wrapped = wrapTextWithAnsi(styled, Math.max(1, width));

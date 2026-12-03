@@ -42,6 +42,7 @@ export interface McpServerDefinition {
 	pluginDataDir?: string;
 	literalEnv?: boolean;
 	inheritEnv?: boolean;
+	openUi?: boolean;
 	/** Only literal true disables a server, matching pi-mcp-adapter. */
 	disabled?: boolean;
 }
@@ -57,7 +58,7 @@ export function isMcpServerDefinition(value: unknown): value is McpServerDefinit
 	for (const field of ["env", "headers"] as const) {
 		if (value[field] !== undefined && !isStringRecord(value[field])) return false;
 	}
-	for (const field of ["exposeResources", "literalEnv", "inheritEnv"] as const) {
+	for (const field of ["exposeResources", "literalEnv", "inheritEnv", "openUi"] as const) {
 		if (value[field] !== undefined && typeof value[field] !== "boolean") return false;
 	}
 	if (value.requestHeadersCommand !== undefined && !isRequestHeadersCommand(value.requestHeadersCommand)) return false;
@@ -313,7 +314,7 @@ function translatePluginStdioServer(
 	pluginRoot: string,
 	raw: Record<string, unknown>,
 ): McpServerDefinition | undefined {
-	if ([...Object.keys(raw)].some((key) => !PLUGIN_STDIO_FIELDS.has(key))) return undefined;
+	if (Object.keys(raw).some((key) => !PLUGIN_STDIO_FIELDS.has(key))) return undefined;
 	if (typeof raw.command !== "string" || !raw.command) return undefined;
 	if (!isBareCommand(raw.command) && !raw.command.startsWith("./")) return undefined;
 	const args = stringArray(raw.args);
@@ -343,7 +344,7 @@ function translatePluginStdioServer(
 }
 
 function translatePluginHttpServer(raw: Record<string, unknown>): McpServerDefinition | undefined {
-	if ([...Object.keys(raw)].some((key) => !PLUGIN_HTTP_FIELDS.has(key))) return undefined;
+	if (Object.keys(raw).some((key) => !PLUGIN_HTTP_FIELDS.has(key))) return undefined;
 	if (typeof raw.url !== "string" || !isValidPluginUrl(raw.url)) return undefined;
 	const headers = stringRecord(raw.headers);
 	if (raw.headers !== undefined && !headers) return undefined;

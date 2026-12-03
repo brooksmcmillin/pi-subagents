@@ -22,8 +22,6 @@ interface Pins {
 	current: Map<string, PinnableTool>;
 	declared: Map<string, DeclaredPin>;
 	registered: Map<string, string>;
-	/** The prompt sections the session transcript recorded, read on session events only. */
-	sections: Record<string, string | null>;
 	/** False when the session should get the current definitions instead of the recorded ones. */
 	pinned: boolean;
 }
@@ -145,12 +143,11 @@ function declaredPins(pi: ExtensionAPI, pins: Pins, ctx: ExtensionContext | unde
 function pinsFor(pi: ExtensionAPI): Pins {
 	const existing = pinsByApi.get(pi);
 	if (existing) return existing;
-	const pins: Pins = { current: new Map(), declared: new Map(), registered: new Map(), sections: {}, pinned: true };
+	const pins: Pins = { current: new Map(), declared: new Map(), registered: new Map(), pinned: true };
 	pinsByApi.set(pi, pins);
 	// Pi restores the transcript's active tools before both events, so handler order does not matter.
 	const refresh = (ctx: ExtensionContext | undefined) => {
 		const system = pins.pinned ? recordedSystemMessage(ctx) : undefined;
-		pins.sections = system?.sections ?? {};
 		pins.declared = declaredPins(pi, pins, ctx, system);
 		for (const name of pins.current.keys()) register(pi, pins, name);
 	};
@@ -160,22 +157,13 @@ function pinsFor(pi: ExtensionAPI): Pins {
 }
 
 /**
- * The text, without its tags, that the session transcript recorded for one of the prompt sections
- * pi-subagents adds, so that section can keep the wording the session already sent.
- * A session that never recorded the section gets undefined.
- */
-export function recordedPromptSection(pi: ExtensionAPI, name: string): string | undefined {
-	return sectionLines(pinsFor(pi).sections[name] ?? undefined, name)?.join("\n");
-}
-
-/**
  * Register a pi-subagents tool so a session keeps the definition, prompt snippet and guidelines
  * its transcript already declared. Only a session that never declared the tool gets this definition.
  */
 export function registerPinnedTool<TParams extends TSchema, TDetails>(pi: ExtensionAPI, tool: ToolDefinition<TParams, TDetails>): void {
 	const pins = pinsFor(pi);
 	// SAFETY: Pinning reads only model-facing fields and re-registers every runtime field unchanged.
-	pins.current.set(tool.name, tool as unknown as PinnableTool);
+	pins.current.set(tool.name, tool as PinnableTool);
 	pins.registered.delete(tool.name);
 	register(pi, pins, tool.name);
 }

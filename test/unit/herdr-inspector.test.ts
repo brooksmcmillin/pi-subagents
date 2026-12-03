@@ -9,7 +9,7 @@ import { readHerdrInspectorBinding } from "../../src/inspectors/herdr/actions.ts
 import { handleInspectorAction } from "../../src/inspectors/actions.ts";
 import { createHerdrInspectorPlugin } from "../../src/inspectors/herdr/plugin.ts";
 import { createHerdrClient, detectHerdr, parseHerdrVersion, supportsRawPanes, type HerdrClient } from "../../src/inspectors/herdr/client.ts";
-import { formatInspectorDashboard, submitInspectorControl } from "../../src/inspectors/inspector-runner.ts";
+import { formatInspectorDashboard, runInspector, submitInspectorControl } from "../../src/inspectors/inspector-runner.ts";
 import { createProjectPaneManager, handleHerdrProjectPaneAction, listHerdrProjectPaneRoots, readHerdrProjectPaneBinding, restoreHerdrProjectPaneSnapshots } from "../../src/inspectors/herdr/project-panes.ts";
 import { decodeSessionRoots } from "../../src/inspectors/session-roots-codec.ts";
 import { consumeSteerRequests, consumeStopRequest } from "../../src/runs/background/control-channel.ts";
@@ -105,6 +105,20 @@ describe("Herdr inspector", () => {
 		const oldResult = await detectHerdr(old);
 		assert.equal(oldResult.ok, false);
 		if (!oldResult.ok) assert.equal(oldResult.error.code, "HERDR_UNSUPPORTED_VERSION");
+	});
+
+	it("formats the inspector command for the pane's own shell", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-herdr-inspector-shell-"));
+		try {
+			writeRun(root);
+			const deps = (env: NodeJS.ProcessEnv) => ({ cwd: root, asyncDirRoot: root, env, plugins: [], runnerPath: path.join(root, "runner.ts") });
+			const posix = await handleInspectorAction("inspector.command", { id: "run-123" }, deps({ SHELL: "/usr/bin/bash.exe" }));
+			assert.doesNotMatch(text(posix), /^& /, "a Git Bash pane cannot parse the PowerShell call operator");
+			const powershell = await handleInspectorAction("inspector.command", { id: "run-123" }, deps({}));
+			assert.equal(text(powershell).startsWith("& "), process.platform === "win32");
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
 	});
 
 	it("opens one raw inspector pane, persists its binding, and closes only that pane", async () => {
@@ -373,6 +387,35 @@ describe("Herdr inspector", () => {
 		}
 	});
 
+	it("keeps a partly typed control line on screen when the dashboard refreshes", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-herdr-typed-line-"));
+		const input = new PassThrough();
+		const output = Object.assign(new PassThrough(), { isTTY: true, columns: 80 });
+		let screen = "";
+		output.on("data", (chunk: Buffer) => { screen += chunk.toString(); });
+		const nextRedraw = () => new Promise<void>((resolve) => {
+			const onData = (chunk: Buffer) => {
+				if (!chunk.toString().includes("\x1b[2J")) return;
+				output.off("data", onData);
+				setImmediate(resolve);
+			};
+			output.on("data", onData);
+		});
+		try {
+			const { asyncDir, status } = writeRun(root);
+			runInspector(["--async-dir", asyncDir, "--run-id", "run-123", "--refresh-ms", "250"], { input, output });
+			input.write("steer keep going");
+			await nextRedraw();
+			assert.match(screen.slice(screen.lastIndexOf("\x1b[2J")), /> steer keep going/);
+
+			fs.writeFileSync(path.join(asyncDir, "status.json"), JSON.stringify({ ...status, state: "complete" }), "utf-8");
+			await nextRedraw();
+		} finally {
+			input.end();
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	it("renders trusted child session fallback and refuses untrusted roots", () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-herdr-session-"));
 		try {
@@ -397,7 +440,9 @@ describe("Herdr inspector", () => {
 	it("opens, reports, and closes a project-owned Herdr pane", async () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi=herdr project pane-"));
 		const previousPiBinary = process.env[PI_SUBAGENT_PI_BINARY_ENV];
+		const previousShell = process.env.SHELL;
 		process.env[PI_SUBAGENT_PI_BINARY_ENV] = path.join(root, "pi-bin");
+		delete process.env.SHELL;
 		try {
 			const projectRoot = fs.realpathSync(root);
 			const ownerRoot = path.join(root, "owner");
@@ -470,6 +515,8 @@ describe("Herdr inspector", () => {
 		} finally {
 			if (previousPiBinary === undefined) delete process.env[PI_SUBAGENT_PI_BINARY_ENV];
 			else process.env[PI_SUBAGENT_PI_BINARY_ENV] = previousPiBinary;
+			if (previousShell === undefined) delete process.env.SHELL;
+			else process.env.SHELL = previousShell;
 			fs.rmSync(root, { recursive: true, force: true });
 		}
 	});
