@@ -289,6 +289,21 @@ describe("inspect-rpc reply content", () => {
 		assert.equal(reply.messages?.length, 2);
 		assert.equal(reply.finalOutput, undefined);
 	});
+	it("falls back to owned replay when the indexed result was replaced by another session", (t) => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-inspect-replaced-result-"));
+		t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+		const runId = "run-replaced";
+		const { resultsDir } = makeRun(root, { runId, resultPayload: { results: [{ output: "owned output" }] } });
+		const inspect = () => buildInspectReply({ requestId: "r-replaced", asyncId: runId }, makeDeps(root, resultsDir));
+		assert.equal(inspect().finalOutput, "owned output");
+		fs.writeFileSync(path.join(resultsDir, `${runId}.json`), JSON.stringify({
+			runId, sessionId: "other-session", results: [{ output: "foreign output" }],
+		}));
+		assert.equal(inspect().finalOutput, undefined);
+		recordWaitCompletion(makeState(root), runId, { runId, sessionId: SESSION_ID, results: [{ output: "saved output" }] },
+			Date.now(), 60_000, { resultsDir, sessionId: SESSION_ID });
+		assert.equal(inspect().finalOutput, "saved output");
+	});
 	it("returns completed output from durable replay after the result payload is consumed", () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-inspect-replay-"));
 		const { resultsDir } = makeRun(root, { runId: "run-replay" });

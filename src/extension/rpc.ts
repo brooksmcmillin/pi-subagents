@@ -4,7 +4,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Compile } from "typebox/compile";
 import { resolveAsyncRunLocation } from "../runs/background/async-resume.ts";
 import { deliverAsyncRunStop } from "../runs/foreground/async-stop-action.ts";
-import { reconcileAsyncRun } from "../runs/background/stale-run-reconciler.ts";
+import { reconcileVerifiedAsyncRun } from "../runs/background/stale-run-reconciler.ts";
 import type { SubagentParamsLike } from "../runs/foreground/subagent-executor.ts";
 import { resolveCurrentSessionId } from "../shared/session-identity.ts";
 import { ownerSessionIds, ownsRun } from "../runs/shared/run-ownership.ts";
@@ -683,7 +683,7 @@ function stopAsyncRun(
 
 	let status;
 	try {
-		status = reconcileAsyncRun(location.asyncDir, { resultsDir, kill: options.kill, now: options.now }).status;
+		status = reconcileVerifiedAsyncRun(location.asyncDir, initialStatus, { resultsDir, kill: options.kill, now: options.now });
 	} catch (error) {
 		throw new SubagentRpcError("execution_failed", error instanceof Error ? error.message : String(error));
 	}

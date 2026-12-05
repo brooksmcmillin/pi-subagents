@@ -90,6 +90,39 @@ describe("result file indexes", () => {
 		}
 	});
 
+	it("serializes competing publications to the same indexed alias", (t) => {
+		const resultsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-result-promotion-race-"));
+		const resultPath = path.join(resultsDir, "shared.json");
+		const first = { id: "first", sessionId: "session-a" };
+		const second = { id: "second", sessionId: "session-b" };
+		const rename = fsDefault.renameSync;
+		let competingState: string | undefined;
+		fsDefault.renameSync = (source, destination) => {
+			if (source === pendingPath(resultsDir, first.sessionId, first.id) && destination === resultPath) {
+				competingState = writeAsyncResultFile(resultPath, second).state;
+			}
+			rename(source, destination);
+		};
+		syncBuiltinESMExports();
+		t.after(() => { fsDefault.renameSync = rename; syncBuiltinESMExports(); fs.rmSync(resultsDir, { recursive: true, force: true }); });
+		assert.equal(writeAsyncResultFile(resultPath, first).state, "public");
+		assert.equal(competingState, "pending");
+		assert.deepEqual(JSON.parse(fs.readFileSync(resultPath, "utf-8")), first);
+		assert.deepEqual(JSON.parse(fs.readFileSync(pendingPath(resultsDir, second.sessionId, second.id), "utf-8")), second);
+	});
+
+	it("finds an owned canonical payload behind a stale alias without promoting", (t) => {
+		const resultsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-result-stale-alias-"));
+		t.after(() => fs.rmSync(resultsDir, { recursive: true, force: true }));
+		const alias = path.join(resultsDir, "indexed-alias.json");
+		const canonical = path.join(resultsDir, "run.json");
+		const owned = { id: "run", sessionId: "session-a" };
+		writeResultIndexForData(alias, owned);
+		fs.writeFileSync(alias, JSON.stringify({ id: "foreign", sessionId: "session-b" }));
+		fs.writeFileSync(canonical, JSON.stringify(owned));
+		assert.equal(resultPayloadPathForSessionRun(resultsDir, owned.sessionId, owned.id, undefined, { promote: false }), canonical);
+	});
+
 	it("writes an indexed pending result without publishing it", () => {
 		const resultsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-result-files-pending-only-"));
 		const originalError = console.error;

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import * as fs from "node:fs";
+import fsDefault, * as fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
@@ -1059,7 +1060,7 @@ describe("subagent extension RPC bridge", () => {
 		});
 	}
 
-	it("uses the async stop control path for stop", async () => {
+	for (const indexError of [false, true]) it(`uses the async stop control path for stop (result index EIO: ${indexError})`, async (t) => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-rpc-stop-"));
 		try {
 			const events = new FakeEvents();
@@ -1087,8 +1088,21 @@ describe("subagent extension RPC bridge", () => {
 				now: () => 150,
 			});
 
+			let indexReadFailed = false;
+			if (indexError) {
+				const readFile = fs.readFileSync;
+				t.mock.method(fsDefault, "readFileSync", (file: fs.PathOrFileDescriptor, ...args: unknown[]) => {
+					if (String(file).startsWith(path.join(resultsDir, "result-index") + path.sep)) {
+						indexReadFailed = true;
+						throw Object.assign(new Error("result index unavailable"), { code: "EIO" });
+					}
+					return Reflect.apply(readFile, fs, [file, ...args]);
+				});
+				syncBuiltinESMExports();
+			}
 			const reply = await request(events, "stop-1", "stop", { id: "run-stop" });
 
+			assert.equal(indexReadFailed, indexError);
 			assert.equal(reply.success, true);
 			assert.equal((reply as { data: { runId?: string; state?: string } }).data.runId, "run-stop");
 			assert.equal((reply as { data: { state?: string } }).data.state, "stopping");
@@ -1098,6 +1112,8 @@ describe("subagent extension RPC bridge", () => {
 
 			bridge.dispose();
 		} finally {
+			t.mock.restoreAll();
+			syncBuiltinESMExports();
 			fs.rmSync(root, { recursive: true, force: true });
 		}
 	});

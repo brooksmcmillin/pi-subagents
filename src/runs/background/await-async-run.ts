@@ -79,7 +79,8 @@ export async function awaitExistingAsyncRun(asyncDir: string, runId: string, sig
 /**
  * Renames the published result to a file owned by `claimant`, if it is still the payload the
  * claimant read. Only one of several concurrent importers can win the rename; the others, and a
- * claimant whose payload a newer one replaced, get undefined and launch fresh.
+ * claimant whose payload a newer one replaced, get undefined and launch fresh. If storage prevents
+ * checking ownership of the bytes, propagate the error rather than authorizing another launch.
  */
 export function claimWorkflowAwaitedResult(asyncDir: string, claimant: string, read: ResultSnapshot & { payloadPath?: string }): string | undefined {
 	const resultPath = workflowAwaitedAsyncResultPath(asyncDir);
@@ -106,7 +107,8 @@ export function claimWorkflowAwaitedResult(asyncDir: string, claimant: string, r
 			if (indexedPath && !candidates.includes(indexedPath) && !resultSnapshotReplaced(indexedPath, read)) return claim(indexedPath);
 			return undefined;
 		});
-	} catch {
+	} catch (error) {
+		if (isStorageAccessError(error)) throw error;
 		return undefined;
 	}
 }

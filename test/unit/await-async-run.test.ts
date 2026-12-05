@@ -173,7 +173,8 @@ describe("awaitExistingAsyncRun", () => {
 			const claimedPath = claimWorkflowAwaitedResult(asyncDir, "workflow-b", snapshot);
 			assert.ok(claimedPath);
 			assert.equal(read(claimedPath, "utf-8"), snapshot.snapshot);
-			assert.equal(claimWorkflowAwaitedResult(asyncDir, "workflow-c", snapshot), undefined);
+			assert.throws(() => claimWorkflowAwaitedResult(asyncDir, "workflow-c", snapshot), { code: "EIO" },
+				"an inaccessible index cannot rule out promotion to an alternate path");
 		} finally {
 			t.mock.restoreAll();
 			syncBuiltinESMExports();
@@ -350,6 +351,59 @@ describe("claimWorkflowAwaitedResult", () => {
 		assert.equal(resultPayloadPathForIndexedRun(asyncDir, "child-run"), resultPath);
 		assert.deepEqual(resultFilesForToolCall(asyncDir, "tool-call-a"), ["workflow-result.json"]);
 	}
+
+	for (const replaced of [false, true]) it(`claims exact pending output beside a foreign public result only if unchanged (${replaced})`, async () => {
+		const asyncDir = childDir();
+		const publicPath = path.join(asyncDir, "workflow-result.json");
+		const foreign = JSON.stringify({ ...paused, sessionId: "session-b" });
+		fs.mkdirSync(asyncDir, { recursive: true });
+		fs.writeFileSync(publicPath, foreign);
+		const read = await importPaused(asyncDir);
+		if (replaced) fs.writeFileSync(publicPath, JSON.stringify(final));
+		const claimed = claimWorkflowAwaitedResult(asyncDir, "workflow-b", read);
+		if (replaced) {
+			assert.equal(claimed, undefined);
+			assert.equal(fs.readFileSync(publicPath, "utf-8"), JSON.stringify(final));
+		} else {
+			assert.ok(claimed);
+			assert.equal(fs.readFileSync(claimed, "utf-8"), read.snapshot);
+			assert.equal(retireResultSnapshot(publicPath, read, claimed), "retired");
+			assert.equal(fs.readFileSync(publicPath, "utf-8"), foreign);
+		}
+	});
+
+	it("claims the newer pending publication when both are owned", async () => {
+		const asyncDir = childDir();
+		const resultPath = path.join(asyncDir, "workflow-result.json");
+		writeStatus(asyncDir, { state: "paused" });
+		writeAsyncResultFile(resultPath, paused);
+		writePendingAsyncResultFile(resultPath, final);
+		const outcome = await awaitExistingAsyncRun(asyncDir, "child-run", new AbortController().signal);
+		assert.equal(outcome.status, "settled");
+		const claimed = claimWorkflowAwaitedResult(asyncDir, "workflow-b", { runId: "child-run", ...outcome.result.importedPublication });
+		assert.ok(claimed);
+		assert.equal(JSON.parse(fs.readFileSync(claimed, "utf-8")).toolCallId, final.toolCallId);
+	});
+
+	it("does not treat an unreadable public payload as an unsuccessful claim that permits fresh launch", async (t) => {
+		const asyncDir = childDir();
+		const resultPath = path.join(asyncDir, "workflow-result.json");
+		const readFile = fs.readFileSync;
+		t.mock.method(fs, "readFileSync", (file: PathOrFileDescriptor, ...args: unknown[]) => {
+			if (file === resultPath) throw Object.assign(new Error("public read unavailable"), { code: "EIO" });
+			return Reflect.apply(readFile, fs, [file, ...args]);
+		});
+		syncBuiltinESMExports();
+		try {
+			const read = await importPaused(asyncDir);
+			assert.throws(() => claimWorkflowAwaitedResult(asyncDir, "workflow-b", read), { code: "EIO" });
+			assert.ok(read.payloadPath);
+			assert.equal(fs.readFileSync(read.payloadPath, "utf-8"), read.snapshot);
+		} finally {
+			t.mock.restoreAll();
+			syncBuiltinESMExports();
+		}
+	});
 
 	it("does not claim a final result that replaced the paused result the claimant imported", async () => {
 		const asyncDir = childDir();

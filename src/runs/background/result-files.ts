@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { isStorageAccessError } from "../../shared/utils.ts";
 import { writeAtomicJson } from "../../shared/atomic-json.ts";
-import { withFileLease } from "../../shared/file-lease.ts";
+import { FileLeaseBusyError, withFileLease } from "../../shared/file-lease.ts";
 import { MISSION_BINDING_FILE } from "../../missions/lifecycle.ts";
 import { encodeIndexSegment, indexSegmentAliases, MAX_INDEX_SEGMENT_BYTES } from "./index-segment.ts";
 
@@ -391,14 +391,19 @@ export function promotePendingResultFile(resultsDir: string, sessionId: string, 
 	if (!pendingPath) return "none";
 	const resultPath = path.join(resultsDir, file);
 	try {
-		if (!assertPendingResultPayloadMatches(pendingPath, sessionId, runId)) return "none";
-		const publicSnapshot = readResultPayload(resultPath);
-		if (publicSnapshot !== undefined && !resultTextMatchesSessionRun(publicSnapshot, sessionId, runId)) return "pending";
-		// POSIX rename replaces the destination atomically. Deleting it first lets a
-		// losing promoter unlink the result that another promoter just published.
-		fs.renameSync(pendingPath, resultPath);
-		return existingResultFile(resultPath, options.onInaccessible) ? "promoted" : "pending";
+		// Different run identities can share an indexed alias; serialize the check and rename by destination.
+		const leaseDir = path.join(resultsDir, RESULT_LEASE_DIR);
+		fs.mkdirSync(leaseDir, { recursive: true });
+		const leasePath = path.join(leaseDir, `public-${createHash("sha256").update(file).digest("hex")}`);
+		return withFileLease(leasePath, () => {
+			if (!assertPendingResultPayloadMatches(pendingPath, sessionId, runId)) return "none";
+			const publicSnapshot = readResultPayload(resultPath);
+			if (publicSnapshot !== undefined && !resultTextMatchesSessionRun(publicSnapshot, sessionId, runId)) return "pending";
+			fs.renameSync(pendingPath, resultPath);
+			return existingResultFile(resultPath, options.onInaccessible) ? "promoted" : "pending";
+		}, 0);
 	} catch (error) {
+		if (error instanceof FileLeaseBusyError) return "pending";
 		if (error instanceof SyntaxError) return "none";
 		const code = (error as NodeJS.ErrnoException).code;
 		if (code === "ENOENT" || code === "EEXIST" || code === "EPERM" || code === "EACCES" || isUnaddressableResultCandidate(error)) {
@@ -514,6 +519,9 @@ export function resultPayloadPathForSessionRun(resultsDir: string, sessionId: st
 		if (pending) return pending.path;
 		if (!entry || entry.file !== path.basename(entry.file) || !entry.file.endsWith(".json")) return undefined;
 		const indexedPath = path.join(resultsDir, entry.file);
+		const canonicalPath = resultFilePath(resultsDir, runId);
+		if (indexedPath !== canonicalPath && !resultPayloadFileMatches(indexedPath, sessionId, runId, () => {})
+			&& resultPayloadFileMatches(canonicalPath, sessionId, runId, onInaccessible)) return canonicalPath;
 		return existingResultFile(indexedPath, onInaccessible) ? indexedPath : undefined;
 	}
 	return (entry ? resultPayloadLocationFromIndex(resultsDir, entry, onInaccessible) : undefined)?.path

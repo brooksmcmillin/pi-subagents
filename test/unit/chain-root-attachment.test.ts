@@ -97,6 +97,29 @@ describe("async chain root attachment", () => {
 		assert.equal(result.exitCode, 0);
 	});
 
+	it("reads the pending result when the public payload is inaccessible", async (t) => {
+		const importedRoot = root();
+		const identity = { runId: importedRoot.runId, sessionId: "session-a" };
+		writeJson(path.join(importedRoot.asyncDir, "status.json"), { ...identity, mode: "single", state: "complete", startedAt: 1 });
+		writePendingAsyncResultFile(importedRoot.resultPath, {
+			...identity, state: "complete", results: [{ agent: "worker", output: "pending output", success: true }],
+		});
+		const read = fs.readFileSync;
+		t.mock.method(fsDefault, "readFileSync", (file: fs.PathOrFileDescriptor, ...args: unknown[]) => {
+			if (file === importedRoot.resultPath) throw Object.assign(new Error("public payload unavailable"), { code: "EIO" });
+			return Reflect.apply(read, fs, [file, ...args]);
+		});
+		syncBuiltinESMExports();
+		try {
+			const result = await waitForImportedAsyncRoot(importedRoot, { requireExactIdentity: true, terminalResultGraceMs: 0 });
+			assert.equal(result.output, "pending output");
+			assert.equal(result.importedPublication?.stalePublic, undefined);
+		} finally {
+			t.mock.restoreAll();
+			syncBuiltinESMExports();
+		}
+	});
+
 	it("retries a transient completion-index read error while attaching", async (t) => {
 		const importedRoot = root();
 		writeJson(path.join(importedRoot.asyncDir, "status.json"), {

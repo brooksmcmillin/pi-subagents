@@ -14,7 +14,7 @@ export interface ImportedAsyncRoot {
 export interface ImportedAsyncRootResult {
 	agent: string;
 	/** `snapshot` is the payload text this result was built from, so cleanup can tell it from a newer one. */
-	importedPublication?: { sessionId?: string; toolCallId?: string; snapshot: string; payloadPath?: string };
+	importedPublication?: { sessionId?: string; toolCallId?: string; snapshot: string; payloadPath?: string; stalePublic?: string };
 	/** Human-readable display name for the child session, when derived at launch. */
 	sessionName?: string;
 	output: string;
@@ -84,7 +84,7 @@ interface AsyncResultFile {
 const TERMINAL_STATES = new Set(["complete", "failed", "partial", "paused", "stopped"]);
 const TERMINAL_STEP_STATUSES = new Set(["complete", "completed", "failed", "partial", "paused", "stopped"]);
 
-function readResultFile(resultPath: string): { data: AsyncResultFile; raw: string; payloadPath: string } | undefined {
+function readResultFile(resultPath: string): { data: AsyncResultFile; raw: string; payloadPath: string; stalePublic?: string } | undefined {
 	let raw: string;
 	try {
 		raw = fs.readFileSync(resultPath, "utf-8");
@@ -99,10 +99,24 @@ function readResultFile(resultPath: string): { data: AsyncResultFile; raw: strin
 
 function readImportedResultFile(root: ImportedAsyncRoot, status: AsyncStatus | null, requireExactIdentity: boolean): ReturnType<typeof readResultFile> {
 	if (requireExactIdentity && status?.runId !== root.runId) return undefined;
-	const direct = readResultFile(root.resultPath);
-	if (direct && (!requireExactIdentity || (status?.sessionId && resultPayloadMatchesSessionRun(direct.data, status.sessionId, root.runId)))) return direct;
+	let direct: ReturnType<typeof readResultFile>;
+	let directError: unknown;
+	try {
+		direct = readResultFile(root.resultPath);
+	} catch (error) {
+		if (!status?.sessionId || !isStorageAccessError(error)) throw error;
+		directError = error;
+	}
+	if (direct && !requireExactIdentity) return direct;
 	if (!status?.sessionId) return undefined;
 	const resultsDir = path.dirname(root.resultPath);
+	if (direct && resultPayloadMatchesSessionRun(direct.data, status.sessionId, root.runId)) {
+		// Pending bytes are newer than the public snapshot beside them.
+		const pendingPath = fallbackResultPayloadPathForSessionRun(resultsDir, status.sessionId, root.runId);
+		const pending = pendingPath ? readResultFile(pendingPath) : undefined;
+		if (pending && resultPayloadMatchesSessionRun(pending.data, status.sessionId, root.runId)) return { ...pending, stalePublic: direct.raw };
+		return direct;
+	}
 	let resultPath: string | undefined;
 	try {
 		resultPath = resultPayloadPathForSessionRun(resultsDir, status.sessionId, root.runId, undefined, { promote: false });
@@ -110,8 +124,12 @@ function readImportedResultFile(root: ImportedAsyncRoot, status: AsyncStatus | n
 		if (!isStorageAccessError(error)) throw error;
 		resultPath = fallbackResultPayloadPathForSessionRun(resultsDir, status.sessionId, root.runId);
 	}
-	const recovered = resultPath ? readResultFile(resultPath) : undefined;
-	return recovered && resultPayloadMatchesSessionRun(recovered.data, status.sessionId, root.runId) ? recovered : undefined;
+	const recovered = resultPath && resultPath !== root.resultPath ? readResultFile(resultPath) : undefined;
+	if (recovered && resultPayloadMatchesSessionRun(recovered.data, status.sessionId, root.runId)) {
+		return { ...recovered, stalePublic: direct?.raw };
+	}
+	if (directError) throw directError;
+	return undefined;
 }
 
 function selectedStatusStep(status: AsyncStatus | null, index: number): NonNullable<AsyncStatus["steps"]>[number] | undefined {
@@ -193,7 +211,7 @@ function outputFromTimeout(root: ImportedAsyncRoot, status: AsyncStatus | null, 
 	};
 }
 
-function buildImportedResult(root: ImportedAsyncRoot, status: AsyncStatus | null, { data: result, raw, payloadPath }: NonNullable<ReturnType<typeof readResultFile>>): ImportedAsyncRootResult {
+function buildImportedResult(root: ImportedAsyncRoot, status: AsyncStatus | null, { data: result, raw, payloadPath, stalePublic }: NonNullable<ReturnType<typeof readResultFile>>): ImportedAsyncRootResult {
 	const child = result.results?.[root.index];
 	const step = selectedStatusStep(status, root.index);
 	const state = resultState(result, child);
@@ -212,6 +230,7 @@ function buildImportedResult(root: ImportedAsyncRoot, status: AsyncStatus | null
 			...(typeof result.toolCallId === "string" ? { toolCallId: result.toolCallId } : {}),
 			snapshot: raw,
 			...(payloadPath !== root.resultPath ? { payloadPath } : {}),
+			...(stalePublic !== undefined ? { stalePublic } : {}),
 		},
 		output: success ? output : (output || error || ""),
 		success,

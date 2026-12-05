@@ -5,7 +5,7 @@ import { DIRS, type AsyncStatus, type NestedRunSummary, type SubagentState } fro
 import { isStorageAccessError, readStatus } from "../../shared/utils.ts";
 import { readSessionMessagesTail, type SessionTranscriptMessage } from "./fleet-view.ts";
 import { completionReplayPath, readCompletionArchive, readCompletionReplay } from "./completion-replay.ts";
-import { resultPayloadPathForSessionRun } from "./result-files.ts";
+import { resultPayloadMatchesSessionRun, resultPayloadPathForSessionRun } from "./result-files.ts";
 import { resolveSubagentRunId } from "./run-id-resolver.ts";
 import { reconcileVerifiedAsyncRun, reconcileNestedAsyncDescendants } from "./stale-run-reconciler.ts";
 import { ownsRun } from "../shared/run-ownership.ts";
@@ -236,7 +236,10 @@ function readSessionBackedOutput(sessionPath: string, trustedRoots: string[], tr
 function readResultOutput(resultsDir: string, sessionId: string, runId: string, stepIndex: number | undefined, trustedRoots: string[], stepAgent: string | undefined, now: () => number, trustedSessionFileRoot?: string): { output?: string; errorText?: string } {
 	try {
 		const resultPath = resultPayloadPathForSessionRun(resultsDir, sessionId, runId);
-		if (resultPath) return resultOutput(JSON.parse(fs.readFileSync(resultPath, "utf-8")) as unknown, stepIndex);
+		if (resultPath) {
+			const payload: unknown = JSON.parse(fs.readFileSync(resultPath, "utf-8"));
+			if (resultPayloadMatchesSessionRun(payload, sessionId, runId)) return resultOutput(payload, stepIndex);
+		}
 	} catch (error) {
 		if (!isStorageAccessError(error)) throw error;
 		// A readable, session-validated replay still provides output when result storage is unavailable.
