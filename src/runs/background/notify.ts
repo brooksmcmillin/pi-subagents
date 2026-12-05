@@ -154,6 +154,7 @@ interface NotifyTimerApi {
 }
 
 export interface RegisterSubagentNotifyOptions {
+	onReplaySettled?: () => void;
 	batchConfig?: CompletionBatchConfig;
 	timers?: NotifyTimerApi;
 	now?: () => number;
@@ -889,6 +890,7 @@ export default function registerSubagentNotify(
 	let unansweredCompletions = new Map<string, { reminded: boolean }>();
 	let bound = false;
 	let boundSessionId: string | undefined;
+	let scheduledReplay: object | undefined;
 	let disposed = false;
 	let unsubscribeSettle: (() => void) | undefined;
 	const ownsResult = options.ownership?.owns
@@ -1102,7 +1104,7 @@ export default function registerSubagentNotify(
 
 	return {
 		deliver,
-		hasPendingSend: () => pending.size > 0,
+		hasPendingSend: () => pending.size > 0 || scheduledReplay !== undefined,
 		getUnstartedWakes: () => unstartedWakes,
 		hasPendingDelivery: () => pending.size > 0 || unstartedWakes.length > 0,
 		messageStarted(message) {
@@ -1129,6 +1131,7 @@ export default function registerSubagentNotify(
 				for (const [content, notice] of queuedNotices) notices.set(content, notice);
 			}
 			bound = true;
+			if (sessionId !== boundSessionId) scheduledReplay = undefined;
 			boundSessionId = sessionId;
 			unstartedWakes = wakes;
 			unansweredCompletions = unanswered;
@@ -1141,7 +1144,18 @@ export default function registerSubagentNotify(
 			// Only the active branch: a resend recorded on an abandoned branch never reached this one.
 			if (firstBind && typeof sessionManager.getBranch === "function") {
 				const pendingNotices = unreplayedPendingNotices(sessionManager.getBranch() as NotifyEntry[]);
-				if (pendingNotices.length) (options.timers?.setTimeout ?? setTimeout)(() => replayNotices(sessionId, pendingNotices), 0);
+				if (pendingNotices.length) {
+					const replay = scheduledReplay = {};
+					(options.timers?.setTimeout ?? setTimeout)(() => {
+						try { replayNotices(sessionId, pendingNotices); }
+						finally {
+							if (scheduledReplay === replay) {
+								scheduledReplay = undefined;
+								options.onReplaySettled?.();
+							}
+						}
+					}, 0);
+				}
 			}
 		},
 		sessionShutdown(reason) {

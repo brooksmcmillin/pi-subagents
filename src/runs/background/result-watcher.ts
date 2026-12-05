@@ -250,10 +250,11 @@ export function createResultWatcher(
 	const pendingTriggerTurn = new Map<string, boolean>();
 	const incompleteResultRetries = new Map<string, number>();
 	const processing = new Set<string>();
+	const ownedInFlight = new Set<string>();
 	const handling = new Set<Promise<void>>();
 	// While deliverPendingResults runs, completions skip the batch delay.
 	let deliveringPending = 0;
-	const identityCache = new Map<string, { signature: string; identity: ResultFileIdentity }>();
+	const identityCache = new Map<string, { signature: string; identity: ResultFileIdentity; owned?: boolean }>();
 	// Result file -> last logged mission-sync error. A failed sync is retried
 	// every pass, so the same error is logged once per result file.
 	const reportedMissionSyncFailures = new Map<string, string>();
@@ -327,7 +328,7 @@ export function createResultWatcher(
 			return undefined;
 		}
 	};
-	const inspectResult = (file: string, knownSignature?: string, observed?: ReadonlySet<string>): { identity: ResultFileIdentity; signature: string } | undefined => {
+	const inspectResult = (file: string, knownSignature?: string, observed?: ReadonlySet<string>): { identity: ResultFileIdentity; signature: string; owned?: boolean } | undefined => {
 		const resultPath = resultPayloadPath(file, observed);
 		if (!resultPath) return undefined;
 		try {
@@ -336,8 +337,9 @@ export function createResultWatcher(
 			const cached = identityCache.get(file);
 			if (cached?.signature === signature) return { identity: cached.identity, signature };
 			const identity = resultFileIdentity(fsApi.readFileSync(resultPath, "utf-8"), file);
-			identityCache.set(file, { signature, identity });
-			return { identity, signature };
+			const inspected = { signature, identity };
+			identityCache.set(file, inspected);
+			return inspected;
 		} catch (error) {
 			identityCache.delete(file);
 			if (isAccessDenied(error)) throw error;
@@ -362,7 +364,8 @@ export function createResultWatcher(
 		// Missing identity stays on the normal parser path so malformed or legacy
 		// files keep their existing diagnostics and compatibility behavior.
 		if (!identity.sessionId) return true;
-		if (ownsResult(identity.sessionId, deliveryOwnerId(identity.sessionId, identity.completionOwnerId, identity.completionOwnerProcess, identity.parentWorkflowRunId))) return true;
+		inspected.owned = ownsResult(identity.sessionId, deliveryOwnerId(identity.sessionId, identity.completionOwnerId, identity.completionOwnerProcess, identity.parentWorkflowRunId));
+		if (inspected.owned) return true;
 		// Acknowledgment removes the observer index; gating on the mission binding instead
 		// re-ran mission sync for an unowned result on every scan.
 		if (identity.runId && fsApi.existsSync(missionObserverIndexPath(resultsDir, identity.runId))) return true;
@@ -396,6 +399,10 @@ export function createResultWatcher(
 			return;
 		}
 		processing.add(file);
+		if (identityCache.get(file)?.owned) {
+			ownedInFlight.add(file);
+			deps.onQueueChanged?.();
+		}
 		let rereadReplacedPayload = false;
 		let resultPath = publicResultPath(file);
 		// The public payload is read just before the payload itself, so anything published after the
@@ -694,6 +701,7 @@ export function createResultWatcher(
 				scheduleResult(file, triggerTurn, RETRY_DELAY_MS);
 			} else if (!isNotFound(error)) reportResultWatcherWarning(state, `Failed to process subagent result file '${resultPath}'`, error);
 		} finally {
+			ownedInFlight.delete(file);
 			processing.delete(file);
 			if (rereadReplacedPayload) scheduleResult(file, triggerTurn);
 		}
@@ -903,6 +911,7 @@ export function createResultWatcher(
 		deliveryActive = true;
 		activeSessionId = state.currentSessionId;
 		deliveryEpoch += 1;
+		ownedInFlight.clear();
 		identityCache.clear();
 	};
 
@@ -917,18 +926,15 @@ export function createResultWatcher(
 		state.resultFileCoalescer.clear();
 		pendingTriggerTurn.clear();
 		processing.clear();
+		ownedInFlight.clear();
 		identityCache.clear();
 		incompleteResultRetries.clear();
 	};
 
 	// Status observes the existing queue; never rescan result storage to paint a badge.
 	const hasQueuedOwnedWork = () => {
-		const owned = (file: string) => {
-			const id = identityCache.get(file)?.identity;
-			return id?.sessionId && ownsResult(id.sessionId, deliveryOwnerId(id.sessionId, id.completionOwnerId, id.completionOwnerProcess, id.parentWorkflowRunId));
-		};
-		for (const file of pendingTriggerTurn.keys()) if (owned(file)) return true;
-		for (const file of processing) if (owned(file)) return true;
+		if (ownedInFlight.size) return true;
+		for (const file of pendingTriggerTurn.keys()) if (identityCache.get(file)?.owned) return true;
 		return false;
 	};
 	return { startResultWatcher, transitionResultDelivery, primeExistingResults, deliverPendingResults, hasPendingResults, hasQueuedOwnedWork, stopResultWatcher, refreshResultDelivery: () => { primeExistingResults(); startDemandPolling(); } };

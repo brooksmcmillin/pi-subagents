@@ -74,6 +74,22 @@ it("keeps reload wakes scoped to one session manager and clears them on quit", a
 	other.notifier.dispose();
 });
 
+it("reports a saved completion until its deferred replay hands off to Pi", async () => {
+	const owner = SessionManager.inMemory();
+	const message = { customType: "subagent-notify", content: "Saved completion", display: true, details: { runs: [] } };
+	owner.appendCustomEntry("subagent-notify-pending", { message });
+	const settled = Promise.withResolvers<void>();
+	const notifier = registerSubagentNotify({ events: createEventBus(), isHeld: () => false, sendMessage: () => false },
+		{ currentSessionId: owner.getSessionId(), completionOwnerId: COMPLETION_OWNER_ID }, { onReplaySettled: settled.resolve });
+	try {
+		notifier.bindSession(owner);
+		assert.equal(notifier.hasPendingSend(), true);
+		await settled.promise;
+		assert.equal(notifier.hasPendingSend(), false);
+		assert.deepEqual(notifier.getUnstartedWakes(), [message.content]);
+	} finally { notifier.dispose(); }
+});
+
 it("keeps wakes accepted before the first session bind", async () => {
 	const owner = SessionManager.inMemory();
 	const sessionId = owner.getSessionId();

@@ -353,6 +353,7 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 	const resultDeliveryOwnership = createResultDeliveryOwnership(state);
 	let taughtState: TaughtState | undefined;
 	const completionNotifier = registerSubagentNotify(wakingPi, state, {
+		onReplaySettled: () => programStatus.sync(),
 		batchConfig: config.completionBatch,
 		ownership: resultDeliveryOwnership,
 		noticeNotes: (runs) => taughtState ? noticeNotes(runs, taughtState) : undefined,
