@@ -129,6 +129,27 @@ describe("result watcher", () => {
 		}
 	});
 
+	it("reports an already queued owned result until its delivery drains without a tracked job", async () => {
+		const resultsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-queued-badge-"));
+		const state = createState();
+		state.currentSessionId = "parent";
+		const holds: boolean[] = [];
+		const watcher = createResultWatcher({ events: { on: () => () => {}, emit() {} } }, state, resultsDir, 60_000, {
+			notifier: { async deliver() { return true; } },
+			onQueueChanged: () => holds.push(watcher.hasQueuedOwnedWork()),
+		});
+		try {
+			writeIndexedResult(path.join(resultsDir, "owned.json"), { id: "owned", sessionId: "parent", success: true, summary: "Ready" });
+			watcher.primeExistingResults();
+			assert.equal(holds.at(-1), true);
+			await watcher.deliverPendingResults();
+			assert.equal(holds.at(-1), false);
+		} finally {
+			watcher.stopResultWatcher();
+			fs.rmSync(resultsDir, { recursive: true, force: true });
+		}
+	});
+
 	it("keeps running workflow launch receipts nonterminal in notifications and completion events", async () => {
 		const resultsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-result-watcher-dispatch-"));
 		const state = createState();

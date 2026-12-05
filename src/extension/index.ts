@@ -456,8 +456,18 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 			agents: merged.agents.map((agent) => agent.maxThinking === discovered.maxThinking ? agent : { ...agent, maxThinking: discovered.maxThinking }),
 		};
 	};
+	const hasOutstandingResults = () => owedResultRunIds.size > 0 || hasLiveSubagentWork(state);
 	const programStatus = registerProgramStatusReporter({
 		enabled: config.programStatus !== false,
+		hasBackgroundWork: () => hasOutstandingResults() || completionNotifier.hasPendingSend() || resultWatcher.hasQueuedOwnedWork(),
+		hasPendingWake: () => parentWake.isPending() || (parentWake.hasDeferredWake()
+			&& withLastUiContext((ctx) => compactionInProgress(ctx.sessionManager)) === true),
+		getQueuedWakes: function* () {
+			for (const wake of completionNotifier.getUnstartedWakes()) yield `result:${wake}`;
+			for (const wake of parentWake.getQueuedWaits()) yield `wait:${wake}`;
+			if (parentWake.hasDeferredWake()) yield "compaction";
+		},
+		isParentPreparing: () => withLastUiContext((ctx) => !ctx.isIdle()) === true,
 		// Fleet history keeps recent finished runs after the widget drops them.
 		getJobs: () => new Map([...(state.fleetJobs ?? []), ...state.asyncJobs]).values(),
 		getPendingRequests: () => supervisorChannel.pending.values(),
@@ -473,7 +483,8 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 		onJobCleanup: (asyncId) => deliveredRunIds.delete(asyncId),
 		deliveryOwnerId: resultDeliveryOwnership.deliveryOwnerId,
 		supervisorRequestState: supervisorChannel.getSupervisorRequestState,
-		onJobsChanged: programStatus.sync,
+		// A completion updates the job before recording its outstanding delivery in the same event.
+		onJobsChanged: () => queueMicrotask(programStatus.sync),
 	});
 	const resultWatcher = createResultWatcher(
 		pi,
@@ -483,9 +494,11 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 		{
 			notifier: completionNotifier,
 			ownership: resultDeliveryOwnership,
+			onQueueChanged: programStatus.sync,
 			onResultDelivered: (runId) => {
 				owedResultRunIds.delete(runId);
 				if (state.asyncJobs.has(runId)) deliveredRunIds.add(runId);
+				programStatus.sync();
 			},
 			observeCompletion: (result) => scheduledRunManager.handleAsyncCompletion(result),
 			observedCompletionRunIds: () => scheduledRunManager.observedCompletionRunIds(),
@@ -1188,6 +1201,7 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 		// starts only once that compaction has finished and its status indicator is cleared.
 		resumeWidgetsAfterCompaction();
 		completionNotifier.messageStarted(event.message);
+		parentWake.messageStarted(event.message);
 	});
 
 	pi.on("agent_settled", () => {
@@ -1237,6 +1251,7 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 				},
 				{ triggerTurn: true },
 			);
+			programStatus.sync();
 		};
 		compactionResumeTimer = setTimeout(wakeWhenIdle, COMPACTION_RESUME_POLL_MS);
 	};
@@ -1258,19 +1273,23 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 			? registerPiWebSessionLiveness({
 				sessionId,
 				...(sessionFile ? { sessionFile } : {}),
-				isActive: () => owedResultRunIds.size > 0 || hasLiveSubagentWork(state) || completionNotifier.hasPendingDelivery() || parentWake.isPending(),
+				isActive: () => hasOutstandingResults() || completionNotifier.hasPendingDelivery() || parentWake.isPending(),
 			})
 			: { registered: false, release: () => {} };
 		releaseHostSessionLiveness = liveness.release;
-		if (liveness.registered) {
-			retainedNestedRouteTracker = createRetainedNestedRouteTracker(state);
-			executorDeps.trackRetainedNestedRoute = retainedNestedRouteTracker.track;
-		}
 		herdrStatusBridge.sessionStarted({
 			hasUI: ctx.hasUI === true,
 			runs: activeHerdrRuns(),
 		});
-		programStatus.sessionStarted({ hasUI: ctx.hasUI === true, mode: ctx.mode });
+		const ui = ctx.mode === "tui" && ctx.hasUI
+			? ctx.ui as ExtensionContext["ui"] & Pick<Parameters<typeof programStatus.sessionStarted>[0], "setBackgroundWork">
+			: undefined;
+		const terminalStatusActive = programStatus.sessionStarted({ hasUI: ctx.hasUI === true, mode: ctx.mode, setBackgroundWork: ui?.setBackgroundWork,
+			session: sessionId ? { manager: ctx.sessionManager, id: sessionId } : undefined });
+		if (liveness.registered || terminalStatusActive) {
+			retainedNestedRouteTracker = createRetainedNestedRouteTracker(state, { onRoutesChanged: programStatus.sync });
+			executorDeps.trackRetainedNestedRoute = retainedNestedRouteTracker.track;
+		}
 		rpcBridge.emitReady(ctx);
 		supervisorChannel.start();
 		supervisorChannel.activateTransport();

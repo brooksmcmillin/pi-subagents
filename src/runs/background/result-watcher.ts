@@ -71,6 +71,7 @@ type ResultWatcherDeps = {
 	ownership?: Pick<ResultDeliveryOwnership, "owns" | "claimedSessionIds" | "deliveryOwnerId">;
 	/** Called once the parent has this run's result: the notifier accepted it, or an earlier delivery already did. */
 	onResultDelivered?: (runId: string) => void;
+	onQueueChanged?: () => void;
 };
 
 type ResultFileChild = {
@@ -231,6 +232,7 @@ export function createResultWatcher(
 	primeExistingResults: (options?: { triggerTurn?: boolean }) => void;
 	deliverPendingResults: () => Promise<void>;
 	hasPendingResults: () => boolean;
+	hasQueuedOwnedWork: () => boolean;
 	refreshResultDelivery: () => void;
 	stopResultWatcher: () => void;
 } {
@@ -280,6 +282,7 @@ export function createResultWatcher(
 		const pendingMode = pendingTriggerTurn.get(file);
 		pendingTriggerTurn.set(file, pendingMode === false || !triggerTurn ? false : true);
 		state.resultFileCoalescer.schedule(file, delayMs);
+		if (pendingMode === undefined) deps.onQueueChanged?.();
 	};
 
 	const publicResultPath = (file: string): string => path.join(resultsDir, file);
@@ -701,7 +704,10 @@ export function createResultWatcher(
 		pendingTriggerTurn.delete(file);
 		const run = handleResult(file, triggerTurn);
 		handling.add(run);
-		void run.finally(() => handling.delete(run));
+		void run.finally(() => {
+			handling.delete(run);
+			deps.onQueueChanged?.();
+		});
 	}, deps.coalesceDelayMs ?? 50);
 	state.resultFileCoalescer = resultFileCoalescer;
 
@@ -915,5 +921,15 @@ export function createResultWatcher(
 		incompleteResultRetries.clear();
 	};
 
-	return { startResultWatcher, transitionResultDelivery, primeExistingResults, deliverPendingResults, hasPendingResults, stopResultWatcher, refreshResultDelivery: () => { primeExistingResults(); startDemandPolling(); } };
+	// Status observes the existing queue; never rescan result storage to paint a badge.
+	const hasQueuedOwnedWork = () => {
+		const owned = (file: string) => {
+			const id = identityCache.get(file)?.identity;
+			return id?.sessionId && ownsResult(id.sessionId, deliveryOwnerId(id.sessionId, id.completionOwnerId, id.completionOwnerProcess, id.parentWorkflowRunId));
+		};
+		for (const file of pendingTriggerTurn.keys()) if (owned(file)) return true;
+		for (const file of processing) if (owned(file)) return true;
+		return false;
+	};
+	return { startResultWatcher, transitionResultDelivery, primeExistingResults, deliverPendingResults, hasPendingResults, hasQueuedOwnedWork, stopResultWatcher, refreshResultDelivery: () => { primeExistingResults(); startDemandPolling(); } };
 }
