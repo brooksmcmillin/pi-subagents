@@ -1,5 +1,5 @@
 import { hasLiveNestedDescendants, projectNestedEvents } from "../runs/shared/nested-events.ts";
-import type { NestedRouteInfo, SubagentState } from "../shared/types.ts";
+import type { AsyncJobState, NestedRouteInfo, SubagentState } from "../shared/types.ts";
 
 export const PI_WEB_SESSION_LIVENESS_REGISTRY_KEY = "@agegr/pi-web/session-liveness/v1";
 const PI_WEB_SESSION_LIVENESS_PROTOCOL_VERSION = 1;
@@ -42,8 +42,9 @@ export function retainLiveForegroundNestedRoute(state: Pick<SubagentState, "reta
 	return true;
 }
 
-export function hasLiveSubagentWork(state: LiveWorkState): boolean {
+export function hasLiveSubagentWork(state: LiveWorkState, includeJob?: (job: AsyncJobState) => boolean): boolean {
 	for (const job of state.asyncJobs.values()) {
+		if (includeJob && !includeJob(job)) continue;
 		if (job.status === "queued" || job.status === "running" || hasLiveNestedDescendants(job.nestedChildren)) return true;
 	}
 	for (const control of state.foregroundControls.values()) {

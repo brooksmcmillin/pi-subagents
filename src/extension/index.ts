@@ -457,10 +457,10 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 			agents: merged.agents.map((agent) => agent.maxThinking === discovered.maxThinking ? agent : { ...agent, maxThinking: discovered.maxThinking }),
 		};
 	};
-	const hasOutstandingResults = () => owedResultRunIds.size > 0 || hasLiveSubagentWork(state);
+	const hasOutstandingResults = (includeJob?: (job: AsyncJobState) => boolean) => owedResultRunIds.size > 0 || hasLiveSubagentWork(state, includeJob);
 	const programStatus = registerProgramStatusReporter({
 		enabled: config.programStatus !== false,
-		hasBackgroundWork: () => hasOutstandingResults() || completionNotifier.hasPendingSend(),
+		hasBackgroundWork: () => hasOutstandingResults(isConfirmedJob) || completionNotifier.hasPendingSend(),
 		hasPendingWake: () => parentWake.isPending() || (parentWake.hasDeferredWake()
 			&& withLastUiContext((ctx) => compactionInProgress(ctx.sessionManager)) === true),
 		getQueuedWakes: function* () {
@@ -470,10 +470,12 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 		},
 		isParentPreparing: () => withLastUiContext((ctx) => !ctx.isIdle()) === true,
 		// Fleet history keeps recent finished runs after the widget drops them.
-		getJobs: () => new Map([...(state.fleetJobs ?? []), ...state.asyncJobs]).values(),
+		getJobs: function* () {
+			for (const job of new Map([...(state.fleetJobs ?? []), ...state.asyncJobs]).values()) if (isConfirmedJob(job)) yield job;
+		},
 		getPendingRequests: () => supervisorChannel.pending.values(),
 	});
-	const { ensurePoller, refreshWidget, handleStarted, handleComplete, resetJobs, restoreActiveJobs, dispose: disposeAsyncJobTracker } = createAsyncJobTracker(pi, state, DIRS.async, {
+	const { isConfirmedJob, ensurePoller, refreshWidget, handleStarted, handleComplete, resetJobs, restoreActiveJobs, dispose: disposeAsyncJobTracker } = createAsyncJobTracker(pi, state, DIRS.async, {
 		widgetEnabled: asyncWidgetEnabled,
 		widgetCollapsed: asyncWidgetCollapsed,
 		widgetLayout: asyncWidgetLayout,

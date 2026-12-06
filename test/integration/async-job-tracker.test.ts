@@ -36,6 +36,7 @@ interface AsyncJobTrackerModule {
 			onJobsChanged?: () => void;
 		},
 	): {
+		isConfirmedJob(job: { asyncId: string }): boolean;
 		ensurePoller(): void;
 		resetJobs(ctx?: unknown): void;
 		restoreActiveJobs(ctx?: unknown): void;
@@ -1268,11 +1269,13 @@ describe("async job tracker", { skip: !available ? "pi packages not available" :
 			tracker.restoreActiveJobs(ui.ctx as never);
 
 			assert.deepEqual([...state.asyncJobs.keys()].sort(), ["run-corrupt", "run-foreign", "run-owned"]);
-			assert.equal(hasLiveSubagentWork(state as never), true);
+			assert.equal(hasLiveSubagentWork(state as never), true, "Pi Web stays conservative while ownership is unknown");
+			assert.equal(hasLiveSubagentWork(state as never, tracker.isConfirmedJob), false, "unconfirmed restored jobs alone cannot hold the terminal");
 
 			denied.clear();
 			await waitForCondition(() => !state.asyncJobs.has("run-foreign") && !state.asyncJobs.has("run-corrupt") && state.asyncJobs.get("run-owned")?.agents?.[0] === "worker", "the runs to resolve by owner");
 			assert.equal(state.asyncJobs.get("run-owned")?.status, "running");
+			assert.equal(hasLiveSubagentWork(state as never, tracker.isConfirmedJob), true, "a confirmed running job acquires the terminal hold");
 			assert.equal(state.asyncJobs.get("run-owned")?.nestedRoute?.eventSink, nestedRoute.eventSink);
 			assert.equal(errors.filter((line) => line.includes("Dropping restored async run 'run-corrupt'") && line.includes("Failed to parse")).length, 1);
 		} finally {
@@ -1725,6 +1728,7 @@ describe("async job tracker", { skip: !available ? "pi packages not available" :
 
 			assert.equal(state.asyncJobs.get("run-unreadable")?.status, "running");
 			assert.equal(state.cleanupTimers.has("run-unreadable"), false);
+			assert.equal(hasLiveSubagentWork(state as never, tracker.isConfirmedJob), true, "a live launch stays eligible even when its file becomes unreadable");
 			assert.equal(hasLiveSubagentWork(state as never), true);
 
 			denied.clear();
