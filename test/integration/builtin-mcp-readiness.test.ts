@@ -23,7 +23,7 @@ const fs = require("node:fs");
 const readline = require("node:readline");
 const [delay, mode, audit] = process.argv.slice(2);
 const record = (event) => fs.appendFileSync(audit, JSON.stringify({ pid: process.pid, mode, event }) + "\\n");
-const reply = (id, result) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n");
+const reply = (id, response) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, ...response }) + "\\n");
 const tools = ["status", "node", "explore", "unselected"].map((name) => ({ name, description: name, inputSchema: { type: "object", properties: {} } }));
 record("started");
 const rl = readline.createInterface({ input: process.stdin });
@@ -31,10 +31,12 @@ rl.on("line", (line) => {
   const message = JSON.parse(line);
   record(message.method);
   if (message.method === "initialize") {
-    if (mode === "fail") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32603, message: "controlled startup failure" } }) + "\\n");
-    else setTimeout(() => { record("initialized"); reply(message.id, { protocolVersion: message.params.protocolVersion, serverInfo: { name: "readiness-fixture", version: "1" }, capabilities: { tools: {} } }); }, Number(delay));
-  } else if (message.method === "tools/list") reply(message.id, { tools });
-  else if (message.method === "tools/call") reply(message.id, { content: [{ type: "text", text: "CALLED_" + message.params.name }] });
+    if (mode === "fail") reply(message.id, { error: { code: -32603, message: "controlled startup failure" } });
+    else setTimeout(() => { record("initialized"); reply(message.id, { result: { protocolVersion: message.params.protocolVersion, serverInfo: { name: "readiness-fixture", version: "1" }, capabilities: { tools: {} } } }); }, Number(delay));
+  } else if (message.method === "tools/list") reply(message.id, { result: { tools } });
+  else if (message.method === "tools/call") reply(message.id, { result: { content: [{ type: "text", text: "CALLED_" + message.params.name }] } });
+  // Reject unsupported requests (including server/discover); ignore unsupported notifications.
+  else if (message.id !== undefined) reply(message.id, { error: { code: -32601, message: "Method not found" } });
 });
 rl.on("close", () => { record("closed"); process.exit(0); });
 `);
