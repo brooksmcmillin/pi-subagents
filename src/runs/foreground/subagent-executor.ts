@@ -6538,6 +6538,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 						step.async = runId !== undefined && path.basename(runId) === runId && fs.existsSync(path.join(path.dirname(asyncDir), runId));
 						persist({ tolerateStatusWriteFailure: true });
 					};
+					let deferredReviewNotice: ReturnType<typeof setTimeout> | undefined;
 					try {
 						// Relaunches may reuse a report already delivered by a child of the interrupted run.
 						if (!workflowReuseSource) assertFreshWorkflowOutput(workflowAggregateOutputPath);
@@ -6610,7 +6611,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 								// A successful child of a running workflow needs no decision: status and the workflow's final notice carry it.
 								// One model-visible message per child grows the parent's context, and a burst of them moves the cache
 								// breakpoint past the provider's lookback, so the next request misses the cache (#3392).
-								if (notification.outcome !== "completed" || !notification.workflowRunning) {
+								const sendChildNotice = () => {
 									try {
 										const triggerTurn = scheduledCompletionTriggersTurn(requestParams.scheduleOrigin, notification.outcome);
 										const content = formatIncrementalChildCompletion(notification);
@@ -6626,6 +6627,18 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 										);
 									} catch (sendError) {
 										console.error(`Failed to send incremental child completion notification for '${notification.childKey}':`, sendError);
+									}
+								};
+								if (notification.outcome !== "completed" || !notification.workflowRunning) {
+									// Ordinary review immediately returns or throws after its only reviewer. A name alone
+									// does not prove that: still wake the parent if a registration keeps working.
+									if (workflowResource?.provenance.name === "ordinary-pr-review" && workflowResource.provenance.version === 1
+										&& notification.childKey === "generalist" && notification.outcome === "failed" && notification.workflowRunning) {
+										deferredReviewNotice = setTimeout(() => {
+											if (deps.state.currentSessionId === currentSessionId && deps.state.completionOwnerId === completionOwnerId) sendChildNotice();
+										}, 200);
+									} else {
+										sendChildNotice();
 									}
 								}
 								deps.refreshResultDelivery?.();
@@ -6884,6 +6897,8 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 						persistClosed = true;
 						appendWorkflowEvent({ type: "subagent.workflow.completed", state: status.state, ...(workflowArgsDigest ? { argsDigest: workflowArgsDigest } : {}), ...(terminalOutcome ? { terminalOutcome } : {}), ...(status.error ? { error: status.error } : {}), ...(status.activityState ? { activityState: status.activityState } : {}) });
 					} finally {
+						// Keep the wake available until publication settles, including capacity retries.
+						clearTimeout(deferredReviewNotice);
 						// Idempotent cleanup only: a failed result/index write must not authorize terminal status.
 						try {
 							settleWorkflowSteerInbox();

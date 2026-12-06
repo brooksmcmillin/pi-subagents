@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { syncBuiltinESMExports } from "node:module";
 import { describe, it } from "node:test";
+import { registerWorkflowResource } from "../../src/api/workflow-resources.ts";
 import { createResultWatcher } from "../../src/runs/background/result-watcher.ts";
 import registerSubagentNotify from "../../src/runs/background/notify.ts";
 import { SUBAGENT_ASYNC_COMPLETE_EVENT, type SubagentState } from "../../src/shared/types.ts";
@@ -87,6 +88,68 @@ describe("host workflow result publication", { skip: !available }, () => {
 				assert.equal(final.results[0].output, "Final child report");
 				await waitForAsyncState(childId, (status) => status.processTerminal?.state === "observed");
 			}
+			notifier.dispose();
+		}
+	});
+	for (const scenario of ["success", "failure", "capacity retry", "owner changed"] as const) it(`preserves ordinary PR review delivery on ${scenario}`, async () => {
+		const success = scenario === "success";
+		const delayPublication = scenario === "capacity retry" || scenario === "owner changed";
+		const ctx = makeMinimalCtx(tempDir);
+		const sessionId = ctx.sessionManager.getSessionId();
+		const state: SubagentState = { baseCwd: tempDir, currentSessionId: sessionId, completionOwnerId: "owner",
+			asyncJobs: new Map(), foregroundControls: new Map(), lastForegroundControlId: null,
+			cleanupTimers: new Map(), lastUiContext: null, poller: null, completionSeen: new Map(), watcher: null,
+			watcherRestartTimer: null, resultFileCoalescer: { schedule: () => false, clear() {} },
+		};
+		const notices: Array<{ customType: string; content: string }> = [];
+		const pi = { events: createEventBus(), getSessionName: () => undefined, isHeld: () => false, sendMessage(message: { customType: string; content: string }) { notices.push(message); } };
+		const executor = createSubagentExecutor!({ pi, state, config: {}, asyncByDefault: false, tempArtifactsDir: tempDir,
+			getSubagentSessionRoot: () => tempDir, expandTilde: (p: string) => p, discoverAgents: () => ({ agents: [makeAgent("reviewer")] }),
+		});
+		const notifier = registerSubagentNotify(pi, state, { batchConfig: { enabled: false } });
+		const registration = registerWorkflowResource({ sessionId, definition: {
+			name: "ordinary-pr-review", version: 1, resolve: () => ({ script: `
+				await runs.run("generalist", { agent: "reviewer", task: "Review the tree" });
+				return { status: "clean" };
+			` }),
+		} });
+		mockPi.onCall(success ? { output: "Review report" } : { exitCode: 1, stderr: "reviewer failed" });
+		const originalWrite = fs.writeFileSync;
+		const writeDeferred = barrier();
+		if (delayPublication) {
+			fs.writeFileSync = ((file, ...args) => {
+				if (String(file).includes(`${path.sep}result-pending${path.sep}`)) {
+					if (scenario === "owner changed") state.completionOwnerId = "replacement-owner";
+					writeDeferred.resolve();
+					throw Object.assign(new Error("injected capacity failure"), { code: "ENOSPC" });
+				}
+				return originalWrite(file, ...args);
+			}) as typeof fs.writeFileSync;
+			syncBuiltinESMExports();
+		}
+		try {
+			const launch = await executor.executePublic("ordinary-review", { workflow: "ordinary-pr-review", async: true }, new AbortController().signal, undefined, ctx);
+			assert.notEqual(launch.isError, true, launch.content[0]?.text);
+			if (delayPublication) {
+				await bounded(writeDeferred.promise);
+				await new Promise((resolve) => setTimeout(resolve, 300));
+				assert.equal(fs.existsSync(path.join(RESULTS_DIR, `${launch.details.asyncId}.json`)), false);
+				assert.deepEqual(notices.map(({ customType }) => customType), scenario === "capacity retry" ? ["subagent-incremental-child-notify"] : []);
+				fs.writeFileSync = originalWrite;
+				syncBuiltinESMExports();
+				state.completionOwnerId = "owner";
+			}
+			const payload = await readAsyncPayload(launch.details.asyncId!);
+			assert.equal(payload.results[0]?.success, success, JSON.stringify(payload.workflow));
+			await notifier.deliver({ ...payload, sessionId, completionOwnerId: state.completionOwnerId });
+			if (!delayPublication) await new Promise((resolve) => setTimeout(resolve, 300));
+			assert.deepEqual(notices.map(({ customType }) => customType), scenario === "capacity retry" ? ["subagent-incremental-child-notify", "subagent-notify"] : ["subagent-notify"]);
+			assert.match(notices.at(-1)!.content, /Workflow receipt:/);
+			assert.match(notices.at(-1)!.content, success ? /"status": "clean"/ : /Background task failed:[\s\S]*reviewer failed/);
+		} finally {
+			fs.writeFileSync = originalWrite;
+			syncBuiltinESMExports();
+			registration.dispose();
 			notifier.dispose();
 		}
 	});

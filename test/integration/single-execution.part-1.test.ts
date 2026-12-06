@@ -206,6 +206,8 @@ describe("single sync execution", { skip: !available ? "pi packages not availabl
 		mockPi.onCall({ matchArgIncludes: "Child A", output: "A done" });
 		mockPi.onCall({ matchArgIncludes: "Child B", output: "B done" });
 		mockPi.onCall({ matchArgIncludes: "Child C", createError: "launch failed" });
+		const release = path.join(tempDir, "release-workflow-sibling");
+		mockPi.onCall({ matchArgIncludes: "Child D", waitForPath: release, output: "D done" });
 		const sent: Array<{ message: { customType?: string; content?: string; details?: unknown }; options?: { triggerTurn?: boolean } }> = [];
 		const sendMessage = (message: unknown, options?: unknown) => {
 			sent.push({
@@ -214,20 +216,29 @@ describe("single sync execution", { skip: !available ? "pi packages not availabl
 			});
 		};
 		const executor = makeExecutor([makeAgent("echo")], {}, false, undefined, true, new Map(), undefined, undefined, createEventBus(), undefined, undefined, sendMessage);
-		const launch = await executor.execute("workflow-child-wakes", {
-			async: true,
-			workflowScript: `await runs.all([{ key: "a", agent: "echo", task: "Child A" }, { key: "b", agent: "echo", task: "Child B" }]); return await runs.run("c", { agent: "echo", task: "Child C" });`,
-		}, new AbortController().signal, undefined, makeMinimalCtx(tempDir));
-		assert.equal(launch.isError, undefined, launch.content[0]?.text ?? "workflow launch failed");
-
-		const childMessages = () => sent.filter(({ message }) => message.customType === "subagent-incremental-child-notify");
-		for (let attempt = 0; attempt < 250 && !childMessages().some(({ message }) => message.content?.includes("**c**")); attempt++) {
-			await new Promise((resolve) => setTimeout(resolve, 20));
-		}
-		// a and b settled before c launched, so any notice of theirs would already be here.
-		assert.deepEqual(childMessages().map(({ message }) => message.content?.split("\n", 1)[0]), ["Workflow child failed: **c**"]);
-		assert.equal(childMessages()[0]!.options?.triggerTurn, true);
-		assert.match(childMessages()[0]!.message.content ?? "", /Status: workflow still running/);
+		const ctx = makeMinimalCtx(tempDir);
+		// Reuse the production name and key without making the name alone a single-child guarantee.
+		const registration = registerWorkflowResource({ sessionId: ctx.sessionManager.getSessionId(), definition: {
+			name: "ordinary-pr-review", version: 1,
+			resolve: () => ({ script: `await runs.all([{ key: "a", agent: "echo", task: "Child A" }, { key: "b", agent: "echo", task: "Child B" }]); return await runs.all([{ key: "generalist", agent: "echo", task: "Child C" }, { key: "d", agent: "echo", task: "Child D" }]);` }),
+		} });
+		try {
+			const launch = await executor.executePublic("workflow-child-wakes", { async: true, workflow: "ordinary-pr-review" }, new AbortController().signal, undefined, ctx);
+			assert.equal(launch.isError, undefined, launch.content[0]?.text ?? "workflow launch failed");
+			try {
+				const childMessages = () => sent.filter(({ message }) => message.customType === "subagent-incremental-child-notify");
+				for (let attempt = 0; attempt < 250 && !childMessages().some(({ message }) => message.content?.includes("**generalist**")); attempt++) {
+					await new Promise((resolve) => setTimeout(resolve, 20));
+				}
+				// a and b have settled, but d cannot finish until the test releases it.
+				assert.deepEqual(childMessages().map(({ message }) => message.content?.split("\n", 1)[0]), ["Workflow child failed: **generalist**"]);
+				assert.equal(childMessages()[0]!.options?.triggerTurn, true);
+				assert.match(childMessages()[0]!.message.content ?? "", /Status: workflow still running/);
+			} finally {
+				fs.writeFileSync(release, "go");
+				await waitForAsyncResultFile(launch.details.asyncId!);
+			}
+		} finally { registration.dispose(); }
 	});
 
 	it("spawns agent and captures output", async () => {
