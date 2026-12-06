@@ -154,6 +154,7 @@ interface NotifyTimerApi {
 }
 
 export interface RegisterSubagentNotifyOptions {
+	onForegroundDelivered?: () => void;
 	batchConfig?: CompletionBatchConfig;
 	timers?: NotifyTimerApi;
 	now?: () => number;
@@ -1097,7 +1098,7 @@ export default function registerSubagentNotify(
 		void deliver(data as CompletionNotification);
 	});
 	const unsubscribeForeground = pi.events.on(SUBAGENT_FOREGROUND_COMPLETE_EVENT, (data) => {
-		void deliver(data as CompletionNotification);
+		void deliver(data as CompletionNotification).finally(options.onForegroundDelivered);
 	});
 
 	return {

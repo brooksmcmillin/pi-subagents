@@ -207,7 +207,7 @@ describe("intercom result delivery cutover", { skip: !available ? "executor not 
 		}, null, 2), "utf-8");
 	}
 
-	function makeExecutor(options: { bridgeMode?: "always" | "off"; resultDelivery?: boolean; agents?: ReturnType<typeof makeAgent>[]; acknowledgeResults?: boolean; kill?: (pid: number, signal?: NodeJS.Signals | 0) => boolean; maxActiveAsyncRunsPerSession?: number } = {}) {
+	function makeExecutor(options: { onForegroundCleanup?: () => void; bridgeMode?: "always" | "off"; resultDelivery?: boolean; agents?: ReturnType<typeof makeAgent>[]; acknowledgeResults?: boolean; kill?: (pid: number, signal?: NodeJS.Signals | 0) => boolean; maxActiveAsyncRunsPerSession?: number } = {}) {
 		const events = createRecordingEventBus({ acknowledgeResults: options.acknowledgeResults ?? true });
 		const state = {
 			baseCwd: tempDir,
@@ -228,6 +228,7 @@ describe("intercom result delivery cutover", { skip: !available ? "executor not 
 			},
 		};
 		const executor = createSubagentExecutor!({
+			onForegroundCleanup: options.onForegroundCleanup,
 			pi: {
 				events,
 				getSessionName: () => "orchestrator",
@@ -1699,7 +1700,11 @@ describe("intercom result delivery cutover", { skip: !available ? "executor not 
 				{ delay: 75, jsonl: [events.assistantMessage(acceptanceReport)] },
 			],
 		});
-		const { executor, events: bus, state } = makeExecutor({ agents: [makeAgent("a", { systemPrompt: "Intercom orchestration channel:" })] });
+		const controlCounts: number[] = [];
+		const { executor, events: bus, state } = makeExecutor({
+			agents: [makeAgent("a", { systemPrompt: "Intercom orchestration channel:" })],
+			onForegroundCleanup: () => controlCounts.push(state.foregroundControls.size),
+		});
 		let detachEmitted = false;
 		const original = await executor.execute(
 			"foreground-detached-completion-original",
@@ -1729,6 +1734,7 @@ describe("intercom result delivery cutover", { skip: !available ? "executor not 
 		});
 		assert.equal(waited.isError, undefined);
 		assert.match(waited.content[0]?.text ?? "", /remembered detached foreground run/);
+		assert.equal(controlCounts.at(-1), 0, "status refresh observes release of the last detached child without another parent turn");
 
 		const completion = bus.emitted.find((event) => event.channel === SUBAGENT_FOREGROUND_COMPLETE_EVENT);
 		assert.ok(completion, "expected a foreground completion event");

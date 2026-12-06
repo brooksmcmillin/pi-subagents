@@ -353,6 +353,7 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 	const resultDeliveryOwnership = createResultDeliveryOwnership(state);
 	let taughtState: TaughtState | undefined;
 	const completionNotifier = registerSubagentNotify(wakingPi, state, {
+		onForegroundDelivered: () => programStatus.syncAfterEvent(),
 		batchConfig: config.completionBatch,
 		ownership: resultDeliveryOwnership,
 		noticeNotes: (runs) => taughtState ? noticeNotes(runs, taughtState) : undefined,
@@ -571,6 +572,7 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 		findPendingAsks: (target) => supervisorChannel.findPendingAsks(target),
 		refreshResultDelivery: () => refreshResultDelivery(),
 		trackRetainedNestedRoute: undefined,
+		onForegroundCleanup: programStatus.syncAfterEvent,
 	};
 	let executor: SubagentExecutor | undefined;
 	let executorPromise: Promise<SubagentExecutor> | undefined;
