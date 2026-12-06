@@ -572,7 +572,7 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 		findPendingAsks: (target) => supervisorChannel.findPendingAsks(target),
 		refreshResultDelivery: () => refreshResultDelivery(),
 		trackRetainedNestedRoute: undefined,
-		onForegroundCleanup: programStatus.syncAfterEvent,
+		onForegroundWorkChanged: programStatus.syncAfterEvent,
 	};
 	let executor: SubagentExecutor | undefined;
 	let executorPromise: Promise<SubagentExecutor> | undefined;

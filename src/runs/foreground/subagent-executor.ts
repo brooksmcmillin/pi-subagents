@@ -483,7 +483,7 @@ interface ExecutorDeps {
 	findPendingAsks?: Parameters<typeof steerAsyncRun>[0]["findPendingAsks"];
 	refreshResultDelivery?: () => void;
 	trackRetainedNestedRoute?: (rootRunId: string) => void;
-	onForegroundCleanup?: () => void;
+	onForegroundWorkChanged?: () => void;
 	kill?: (pid: number, signal?: NodeJS.Signals | 0) => boolean;
 	/** Set when this executor runs inside a child session; carries the runtime settings the host passes instead of environment variables. */
 	childRuntime?: ChildRuntimeConfig;
@@ -4636,7 +4636,7 @@ async function runSinglePath(data: ExecutionContextData, deps: ExecutorDeps): Pr
 							finishTrackedForegroundChild();
 						} finally {
 							removeForegroundControlIfIdle(deps.state, runId, deps.trackRetainedNestedRoute);
-							deps.onForegroundCleanup?.();
+							deps.onForegroundWorkChanged?.();
 						}
 					}
 				}
@@ -8400,6 +8400,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			};
 			deps.state.foregroundControls.set(runId, foregroundControl);
 			deps.state.lastForegroundControlId = runId;
+			deps.onForegroundWorkChanged?.();
 			deps.activateSupervisorTransport?.();
 			deps.refreshResultDelivery?.();
 		}
@@ -8543,7 +8544,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			if (foregroundControl) {
 				settleForegroundSchedulingOwner(foregroundControl);
 				removeForegroundControlIfIdle(deps.state, runId, deps.trackRetainedNestedRoute);
-				deps.onForegroundCleanup?.();
+				deps.onForegroundWorkChanged?.();
 			}
 		}
 
