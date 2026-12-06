@@ -1286,6 +1286,36 @@ describe("async job tracker", { skip: !available ? "pi packages not available" :
 		}
 	});
 
+	it("reports the sole restored job when its running status becomes readable", async (t) => {
+		const root = createTempDir("pi-confirm-restored-job-");
+		const dir = path.join(root, "owned");
+		const denied = denyStat(t);
+		const state = createState();
+		state.currentSessionId = "session-owner";
+		const holds: boolean[] = [];
+		const writes: string[] = [];
+		const tracker = createTracker(createEventRecorder().pi, state as never, root, { pollIntervalMs: 10, onJobsChanged: () => reporter.syncAfterEvent() });
+		const reporter = registerProgramStatusReporter({ enabled: true, isTTY: true, env: { TERM: "xterm" },
+			getPendingRequests: () => [], getJobs: () => [...state.asyncJobs.values()].filter(tracker.isConfirmedJob),
+			hasBackgroundWork: () => hasLiveSubagentWork(state as never, tracker.isConfirmedJob), write: data => writes.push(data) });
+		try {
+			writeRunningAsyncStatus(dir, "owned", "session-owner");
+			updateActiveRunIndex(dir, "running");
+			denied.add(path.join(dir, "status.json"));
+			tracker.restoreActiveJobs(createUiContext().ctx as never);
+			reporter.sessionStarted({ hasUI: true, mode: "tui", setBackgroundWork: (_key, active) => holds.push(active) });
+			assert.ok(state.asyncJobs.has("owned"));
+			assert.ok(!holds.includes(true));
+			assert.deepEqual(writes, []);
+			denied.clear();
+			await waitForCondition(() => holds.includes(true) && writes.some(row => row.includes("state=working")), "confirmation alone to acquire the hold and publish the badge");
+		} finally {
+			reporter.dispose("quit");
+			tracker.resetJobs();
+			removeTempDir(root);
+		}
+	});
+
 	it("restores a run whose directory cannot be searched without dropping the other runs", async (t) => {
 		const asyncRoot = createTempDir("pi-async-job-restore-unsearchable-");
 		const originalError = console.error;

@@ -487,6 +487,8 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 			Object.assign(job, restored, { status: job.status, controlEventCursor: job.controlEventCursor ?? restored.controlEventCursor });
 			rememberFleetJob(state, job);
 			unverifiedRuns.delete(job.asyncId);
+			// Confirmation changes terminal eligibility even if the job is still running.
+			options.onJobsChanged?.();
 		}
 		const widgetExpanded = withLastUiContext((ctx) => ctx.ui.getToolsExpanded?.() ?? false) ?? false;
 		const widgetStateBefore = widgetRenderKey(job, widgetExpanded);
