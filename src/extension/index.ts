@@ -353,7 +353,6 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 	const resultDeliveryOwnership = createResultDeliveryOwnership(state);
 	let taughtState: TaughtState | undefined;
 	const completionNotifier = registerSubagentNotify(wakingPi, state, {
-		onReplaySettled: () => programStatus.sync(),
 		batchConfig: config.completionBatch,
 		ownership: resultDeliveryOwnership,
 		noticeNotes: (runs) => taughtState ? noticeNotes(runs, taughtState) : undefined,
@@ -460,7 +459,7 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 	const hasOutstandingResults = () => owedResultRunIds.size > 0 || hasLiveSubagentWork(state);
 	const programStatus = registerProgramStatusReporter({
 		enabled: config.programStatus !== false,
-		hasBackgroundWork: () => hasOutstandingResults() || completionNotifier.hasPendingSend() || resultWatcher.hasQueuedOwnedWork(),
+		hasBackgroundWork: () => hasOutstandingResults() || completionNotifier.hasPendingSend(),
 		hasPendingWake: () => parentWake.isPending() || (parentWake.hasDeferredWake()
 			&& withLastUiContext((ctx) => compactionInProgress(ctx.sessionManager)) === true),
 		getQueuedWakes: function* () {
@@ -495,7 +494,6 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 		{
 			notifier: completionNotifier,
 			ownership: resultDeliveryOwnership,
-			onQueueChanged: programStatus.sync,
 			onResultDelivered: (runId) => {
 				owedResultRunIds.delete(runId);
 				if (state.asyncJobs.has(runId)) deliveredRunIds.add(runId);

@@ -129,58 +129,6 @@ describe("result watcher", () => {
 		}
 	});
 
-	it("reports an already queued owned result until its delivery drains without a tracked job", async () => {
-		const resultsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-queued-badge-"));
-		const state = createState();
-		state.currentSessionId = "parent";
-		const holds: boolean[] = [];
-		const watcher = createResultWatcher({ events: { on: () => () => {}, emit() {} } }, state, resultsDir, 60_000, {
-			notifier: { async deliver() { return true; } },
-			onQueueChanged: () => holds.push(watcher.hasQueuedOwnedWork()),
-		});
-		try {
-			writeIndexedResult(path.join(resultsDir, "owned.json"), { id: "owned", sessionId: "parent", success: true, summary: "Ready" });
-			watcher.primeExistingResults();
-			assert.equal(holds.at(-1), true);
-			await watcher.deliverPendingResults();
-			assert.equal(holds.at(-1), false);
-		} finally {
-			watcher.stopResultWatcher();
-			fs.rmSync(resultsDir, { recursive: true, force: true });
-		}
-	});
-
-	it("shows native result delivery while the send is paused without probing ownership to paint status", async () => {
-		const resultsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-native-badge-"));
-		const state = createState();
-		state.currentSessionId = "parent";
-		let probes = 0;
-		let held = false;
-		let sending = false;
-		const release = Promise.withResolvers<boolean>();
-		const watcher = createResultWatcher({ events: { on: () => () => {}, emit() {} } }, state, resultsDir, 60_000, {
-			deliverIntercomResults: false,
-			ownership: { owns: (id) => id === "parent", claimedSessionIds: () => [], deliveryOwnerId: (_id, owner) => { probes++; return owner; } },
-			notifier: { deliver() { sending = true; return release.promise; } },
-			onQueueChanged: () => { held = watcher.hasQueuedOwnedWork(); },
-		});
-		try {
-			watcher.startResultWatcher();
-			writeIndexedResult(path.join(resultsDir, "owned.json"), { id: "owned", sessionId: "parent", success: true, summary: "Ready" });
-			assert.ok(await waitForPredicate(() => sending));
-			assert.equal(held, true);
-			const before = probes;
-			assert.equal(watcher.hasQueuedOwnedWork(), true);
-			assert.equal(probes, before);
-			release.resolve(true);
-			assert.ok(await waitForPredicate(() => !held));
-		} finally {
-			release.resolve(true);
-			watcher.stopResultWatcher();
-			fs.rmSync(resultsDir, { recursive: true, force: true });
-		}
-	});
-
 	it("keeps running workflow launch receipts nonterminal in notifications and completion events", async () => {
 		const resultsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-result-watcher-dispatch-"));
 		const state = createState();
