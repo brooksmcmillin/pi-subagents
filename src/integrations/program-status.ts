@@ -40,6 +40,7 @@ export interface ProgramStatusReporter {
 	/** Only the interactive TUI session on a real terminal reports. */
 	sessionStarted(input: { hasUI: boolean; mode?: string; session?: { manager: object; id: string }; setBackgroundWork?: (key: string, active: boolean) => void }): boolean;
 	sync(): void;
+	syncAfterEvent(): void;
 	agentStarted(): void;
 	agentSettled(): void;
 	/**
@@ -247,6 +248,8 @@ export function registerProgramStatusReporter(options: ProgramStatusReporterOpti
 			return active;
 		},
 		sync,
+		// Completion listeners can transfer the hold from a job or result to a parent wake.
+		syncAfterEvent: () => queueMicrotask(sync),
 		agentStarted() {
 			parentIdle = false;
 			sync();

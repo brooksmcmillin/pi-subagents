@@ -483,8 +483,7 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 		onJobCleanup: (asyncId) => deliveredRunIds.delete(asyncId),
 		deliveryOwnerId: resultDeliveryOwnership.deliveryOwnerId,
 		supervisorRequestState: supervisorChannel.getSupervisorRequestState,
-		// A completion updates the job before recording its outstanding delivery in the same event.
-		onJobsChanged: () => queueMicrotask(programStatus.sync),
+		onJobsChanged: programStatus.syncAfterEvent,
 	});
 	const resultWatcher = createResultWatcher(
 		pi,
@@ -497,7 +496,7 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 			onResultDelivered: (runId) => {
 				owedResultRunIds.delete(runId);
 				if (state.asyncJobs.has(runId)) deliveredRunIds.add(runId);
-				programStatus.sync();
+				programStatus.syncAfterEvent();
 			},
 			observeCompletion: (result) => scheduledRunManager.handleAsyncCompletion(result),
 			observedCompletionRunIds: () => scheduledRunManager.observedCompletionRunIds(),

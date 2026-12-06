@@ -186,6 +186,25 @@ describe("OSC 7501 program status", () => {
 		assert.equal(records().at(-1)?.state, "done");
 	});
 
+	it("keeps an idle parent's hold when a quiet delivery wakes a live wait in the same event", async () => {
+		let delivering = true;
+		const wake = createParentWake({ sendMessage() {} });
+		wake.bindSession({ isIdle: () => true, sessionManager: { getSessionId: () => "wait" } as Parameters<typeof wake.bindSession>[0]["sessionManager"] });
+		const { instance, holds, records } = reporter({ jobs: [job("review", "complete")],
+			hasBackgroundWork: () => delivering, hasPendingWake: wake.isPending });
+		delivering = false;
+		instance.syncAfterEvent();
+		wake.sendMessage({ customType: "subagent-wait-subscription", content: "ready", display: true }, { triggerTurn: true });
+		await Promise.resolve();
+		assert.deepEqual(holds, [true]);
+		assert.deepEqual(records(), []);
+		wake.agentStarted();
+		instance.agentStarted();
+		instance.agentSettled();
+		assert.deepEqual(holds, [true, false]);
+		assert.equal(records().at(-1)?.state, "done");
+	});
+
 	it("holds a busy wait-subscription wake after a non-waking result is delivered", () => {
 		let now = 0;
 		let idle = true;
