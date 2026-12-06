@@ -353,6 +353,7 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 	const resultDeliveryOwnership = createResultDeliveryOwnership(state);
 	let taughtState: TaughtState | undefined;
 	const completionNotifier = registerSubagentNotify(wakingPi, state, {
+		onForegroundDelivered: () => programStatus.syncAfterEvent(),
 		batchConfig: config.completionBatch,
 		ownership: resultDeliveryOwnership,
 		noticeNotes: (runs) => taughtState ? noticeNotes(runs, taughtState) : undefined,
@@ -456,13 +457,25 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 			agents: merged.agents.map((agent) => agent.maxThinking === discovered.maxThinking ? agent : { ...agent, maxThinking: discovered.maxThinking }),
 		};
 	};
+	const hasOutstandingResults = (includeJob?: (job: AsyncJobState) => boolean) => owedResultRunIds.size > 0 || hasLiveSubagentWork(state, includeJob);
 	const programStatus = registerProgramStatusReporter({
 		enabled: config.programStatus !== false,
+		hasBackgroundWork: () => hasOutstandingResults(isConfirmedJob) || completionNotifier.hasPendingSend(),
+		hasPendingWake: () => parentWake.isPending() || (parentWake.hasDeferredWake()
+			&& withLastUiContext((ctx) => compactionInProgress(ctx.sessionManager)) === true),
+		getQueuedWakes: function* () {
+			for (const wake of completionNotifier.getUnstartedWakes()) yield `result:${wake}`;
+			for (const wake of parentWake.getQueuedWaits()) yield `wait:${wake}`;
+			if (parentWake.hasDeferredWake()) yield "compaction";
+		},
+		isParentPreparing: () => withLastUiContext((ctx) => !ctx.isIdle()) === true,
 		// Fleet history keeps recent finished runs after the widget drops them.
-		getJobs: () => new Map([...(state.fleetJobs ?? []), ...state.asyncJobs]).values(),
+		getJobs: function* () {
+			for (const job of new Map([...(state.fleetJobs ?? []), ...state.asyncJobs]).values()) if (isConfirmedJob(job)) yield job;
+		},
 		getPendingRequests: () => supervisorChannel.pending.values(),
 	});
-	const { ensurePoller, refreshWidget, handleStarted, handleComplete, resetJobs, restoreActiveJobs, dispose: disposeAsyncJobTracker } = createAsyncJobTracker(pi, state, DIRS.async, {
+	const { isConfirmedJob, ensurePoller, refreshWidget, handleStarted, handleComplete, resetJobs, restoreActiveJobs, dispose: disposeAsyncJobTracker } = createAsyncJobTracker(pi, state, DIRS.async, {
 		widgetEnabled: asyncWidgetEnabled,
 		widgetCollapsed: asyncWidgetCollapsed,
 		widgetLayout: asyncWidgetLayout,
@@ -473,7 +486,7 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 		onJobCleanup: (asyncId) => deliveredRunIds.delete(asyncId),
 		deliveryOwnerId: resultDeliveryOwnership.deliveryOwnerId,
 		supervisorRequestState: supervisorChannel.getSupervisorRequestState,
-		onJobsChanged: programStatus.sync,
+		onJobsChanged: programStatus.syncAfterEvent,
 	});
 	const resultWatcher = createResultWatcher(
 		pi,
@@ -486,6 +499,7 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 			onResultDelivered: (runId) => {
 				owedResultRunIds.delete(runId);
 				if (state.asyncJobs.has(runId)) deliveredRunIds.add(runId);
+				programStatus.syncAfterEvent();
 			},
 			observeCompletion: (result) => scheduledRunManager.handleAsyncCompletion(result),
 			observedCompletionRunIds: () => scheduledRunManager.observedCompletionRunIds(),
@@ -560,6 +574,7 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 		findPendingAsks: (target) => supervisorChannel.findPendingAsks(target),
 		refreshResultDelivery: () => refreshResultDelivery(),
 		trackRetainedNestedRoute: undefined,
+		onForegroundWorkChanged: programStatus.syncAfterEvent,
 	};
 	let executor: SubagentExecutor | undefined;
 	let executorPromise: Promise<SubagentExecutor> | undefined;
@@ -1188,6 +1203,7 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 		// starts only once that compaction has finished and its status indicator is cleared.
 		resumeWidgetsAfterCompaction();
 		completionNotifier.messageStarted(event.message);
+		parentWake.messageStarted(event.message);
 	});
 
 	pi.on("agent_settled", () => {
@@ -1237,6 +1253,7 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 				},
 				{ triggerTurn: true },
 			);
+			programStatus.sync();
 		};
 		compactionResumeTimer = setTimeout(wakeWhenIdle, COMPACTION_RESUME_POLL_MS);
 	};
@@ -1258,19 +1275,23 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 			? registerPiWebSessionLiveness({
 				sessionId,
 				...(sessionFile ? { sessionFile } : {}),
-				isActive: () => owedResultRunIds.size > 0 || hasLiveSubagentWork(state) || completionNotifier.hasPendingDelivery() || parentWake.isPending(),
+				isActive: () => hasOutstandingResults() || completionNotifier.hasPendingDelivery() || parentWake.isPending(),
 			})
 			: { registered: false, release: () => {} };
 		releaseHostSessionLiveness = liveness.release;
-		if (liveness.registered) {
-			retainedNestedRouteTracker = createRetainedNestedRouteTracker(state);
-			executorDeps.trackRetainedNestedRoute = retainedNestedRouteTracker.track;
-		}
 		herdrStatusBridge.sessionStarted({
 			hasUI: ctx.hasUI === true,
 			runs: activeHerdrRuns(),
 		});
-		programStatus.sessionStarted({ hasUI: ctx.hasUI === true, mode: ctx.mode });
+		const ui = ctx.mode === "tui" && ctx.hasUI
+			? ctx.ui as ExtensionContext["ui"] & Pick<Parameters<typeof programStatus.sessionStarted>[0], "setBackgroundWork">
+			: undefined;
+		const terminalStatusActive = programStatus.sessionStarted({ hasUI: ctx.hasUI === true, mode: ctx.mode, setBackgroundWork: ui?.setBackgroundWork,
+			session: sessionId ? { manager: ctx.sessionManager, id: sessionId } : undefined });
+		if (liveness.registered || terminalStatusActive) {
+			retainedNestedRouteTracker = createRetainedNestedRouteTracker(state, { onRoutesChanged: programStatus.sync });
+			executorDeps.trackRetainedNestedRoute = retainedNestedRouteTracker.track;
+		}
 		rpcBridge.emitReady(ctx);
 		supervisorChannel.start();
 		supervisorChannel.activateTransport();

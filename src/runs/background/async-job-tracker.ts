@@ -84,6 +84,7 @@ function rememberFleetJob(state: SubagentState, job: AsyncJobState): void {
 }
 
 export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: SubagentState, asyncDirRoot: string, options: AsyncJobTrackerOptions = {}): {
+	isConfirmedJob: (job: AsyncJobState) => boolean;
 	ensurePoller: () => void;
 	refreshWidget: (ctx: ExtensionContext) => void;
 	handleStarted: (data: unknown) => void;
@@ -110,7 +111,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 	const unreadableStatusRuns = new Set<string>();
 	// Restored runs whose status.json was unreadable, so their owner is unknown. Each is counted as
 	// this session's until a read shows otherwise; nothing writes to it before then.
-	const unverifiedRuns = new Set<string>();
+	const unverifiedRuns = new Map<string, AsyncJobState>();
 	const supervisorNoticeTimers = new Map<string, { asyncId: string; timer: ReturnType<typeof setTimeout> }>();
 	let rootWatcher: fs.FSWatcher | undefined;
 	let nextLivenessAt = Date.now() + livenessIntervalMs;
@@ -486,6 +487,8 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 			Object.assign(job, restored, { status: job.status, controlEventCursor: job.controlEventCursor ?? restored.controlEventCursor });
 			rememberFleetJob(state, job);
 			unverifiedRuns.delete(job.asyncId);
+			// Confirmation changes terminal eligibility even if the job is still running.
+			options.onJobsChanged?.();
 		}
 		const widgetExpanded = withLastUiContext((ctx) => ctx.ui.getToolsExpanded?.() ?? false) ?? false;
 		const widgetStateBefore = widgetRenderKey(job, widgetExpanded);
@@ -955,7 +958,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 			}
 			state.asyncJobs.set(runId, job);
 			runningJobIds.add(runId);
-			unverifiedRuns.add(runId);
+			unverifiedRuns.set(runId, job);
 			watchJob(job);
 		}
 		state.statusProjectionSessionId = state.currentSessionId;
@@ -964,5 +967,6 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 		rerenderLastWidget();
 	};
 
-	return { ensurePoller, refreshWidget, handleStarted, handleComplete, resetJobs, restoreActiveJobs, dispose };
+	const isConfirmedJob = (job: AsyncJobState) => unverifiedRuns.get(job.asyncId) !== job;
+	return { isConfirmedJob, ensurePoller, refreshWidget, handleStarted, handleComplete, resetJobs, restoreActiveJobs, dispose };
 }
