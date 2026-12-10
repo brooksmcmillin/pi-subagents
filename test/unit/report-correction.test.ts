@@ -305,10 +305,16 @@ it(`public report.correct from another parent uses ${storage} evidence without t
 	const originalStatus = storage === "persisted-after-restart" ? fs.readFileSync(statusFile) : undefined;
 	const state = { baseCwd: f.cwd, currentSessionId: "new-conversation", asyncJobs: new Map(), foregroundRuns: new Map(storage === "foreground" ? [["source-run", retained]] : []), foregroundControls: new Map(),
 		lastForegroundControlId: null, cleanupTimers: new Map(), lastUiContext: null, poller: null, completionSeen: new Map(), watcher: null, watcherRestartTimer: null, resultFileCoalescer: { schedule: () => false, clear() {} } };
-	const executor = createSubagentExecutor({ pi: { events: { emit() {}, on() { return () => {}; } }, getSessionName: () => "parent" }, state,
+	const deps = { pi: { events: { emit() {}, on() { return () => {}; } }, getSessionName: () => "parent" }, state,
 		config: { maxSubagentDepth: 2, control: {}, intercomBridge: {} }, asyncByDefault: false, tempArtifactsDir: f.root, getSubagentSessionRoot: () => f.root,
-		expandTilde: (value: string) => value, discoverAgents: () => ({ agents: [] }) } as never);
+		expandTilde: (value: string) => value, discoverAgents: () => ({ agents: [] }) };
+	const executor = createSubagentExecutor(deps as never);
 	const ctx = { cwd: f.cwd, hasUI: false, sessionManager: { getSessionId: () => "new-conversation", getSessionFile: () => null }, modelRegistry: { getAvailable: () => [] } } as never;
+	const childExecutor = createSubagentExecutor({ ...deps, childRuntime: { fanoutChild: true, depth: 1 } } as never);
+	const denied = await childExecutor.executePublic("child-correction", { action: "report.correct", id: "source-run", message: "Reassess" }, new AbortController().signal, undefined, ctx);
+	assert.equal(denied.isError, true);
+	assert.match(JSON.stringify(denied.content), /parent-only/);
+	assert.equal(stub.launches(), 0);
 	const result = await executor.execute("correction", { action: "report.correct", id: "source-run", message: "Reassess the format blocker." }, new AbortController().signal, undefined, ctx);
 	assert.notEqual(result.isError, true, JSON.stringify(result.content));
 	assert.deepEqual(result.details.reportCorrection?.proposedReport, clean); assert.equal(stub.launches(), 1); assert.equal(JSON.stringify(retained), original);

@@ -1,9 +1,9 @@
 # Compact task delivery
 
-Use with `../SKILL.md` for an operator-authorized, single-seam task in one
+Use with the [workflow guide](../../../docs/workflows.md) for an operator-authorized, single-seam task in one
 verified workspace: bounded implementation, validation, and review. This is a
 reading route through existing primitives, not a new runner or permission grant.
-For ordinary delivery, these two files suffice; do not recursively load linked
+For ordinary delivery, this recipe and the recommended orchestration pattern suffice; do not recursively load linked
 references. Read an advanced branch below only when its trigger applies, before
 using that capability. User/project instructions and required domain policies
 still apply in full, including stricter review or publication gates.
@@ -27,7 +27,7 @@ still apply in full, including stricter review or publication gates.
   and commands generating files. Confirm the old writer terminal and preserve
   its partial diff/handoff before transferring ownership. Read-only review needs
   a quiescent, pinned candidate, not a moving diff.
-- Discover `subagent({ action: "list", capabilities: true, cwd: CWD })`; launch
+- Discover `subagent_agents({ capabilities: true, cwd: CWD, agentScope: SCOPE })`; launch
   with that same explicit cwd/scope. Re-list after provisioning or cwd changes.
   An unavailable role is not permission to switch to a primary checkout.
 - Give each child a cold-start packet: objective and acceptance; repo/cwd/ref;
@@ -64,9 +64,9 @@ const review = await runs.run("delivery-review", {
 return { stage: "parent-disposition", writer, review };
 ```
 
-Pass the source string in `subagent({ async: true, cwd: CWD, options: { script },
+Pass the source string in `subagent_workflow({ async: true, cwd: CWD, script, options: { agentScope: SCOPE },
 args: { cwd: CWD, writerPacket: WRITER_PACKET, reviewPacket: REVIEW_PACKET } })`.
-Omit child `async` so `await runs.run` observes completion,
+Validate authored code first with the same script, args, cwd and shared options and `validate: true`; launch only after validation passes. Omit child `async` so `await runs.run` observes completion,
 not a dispatch receipt. A failed child rejects the awaited call and stops the
 sequence before review. Relative `output` paths bind reports under run artifacts,
 not the repository; filenames in task prose do not bind outputs. Inspect returned
@@ -82,8 +82,8 @@ mutation boundary.
 
 During native async work, continue only safe independent work. If none remains,
 record the completion wake trigger and yield. Do not poll, sleep, switch to
-foreground or call `bg_wait` merely to await native completion notifications.
-Answer `contact_supervisor(reason: "need_decision")` via `subagent_supervisor`
+foreground or call `subagent_wait` merely to await native completion notifications.
+Answer `contact_supervisor(reason: "need_decision")` via `subagent_reply({replyTo, message})`
 only within existing authority; escalate missing authorization, credentials or
 consequential scope/product/architecture choices to the operator. A timeout is
 not consent. If supervisor tools are unavailable, require a blocked handoff.
@@ -151,7 +151,7 @@ only for a concrete missing contract. Do not treat this table as a reading list.
 Run `node --experimental-strip-types --test test/unit/task-delivery-guidance.test.ts`
 from the package root. It replays this exact example through the existing workflow
 sandbox with fake child results, tests failure short-circuiting and checks the
-reading route and safety contracts. It measures `SKILL.md` plus this recipe against
+reading route and safety contracts. It measures the recommended pattern plus this recipe against
 the approximately 149,000-character observed reference baseline. This proves
 script composition and prose contracts, not live model compliance, child safety
 enforcement or end-to-end publication. No paid model calls are made.

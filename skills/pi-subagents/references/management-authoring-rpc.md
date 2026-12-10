@@ -4,28 +4,28 @@ This file is a detailed reference for the compact task-delivery recipe.
 
 ## Management Mode
 
-The `subagent(...)` tool also supports management actions.
+Use the typed management tools. Discover deferred tools with `tool_search`.
 
-### List available agents and legacy chain records
+### List available agents
 
 ```typescript
-subagent({ action: "list" })
+subagent_agents({})
 ```
 
 ### List retained children
 
 ```typescript
-subagent({ action: "children.list" })
+subagent_status({ view: "children" })
 ```
 
-Lists up to the last 10 retained workflow children from this parent session with explicit `resumable` or `not resumable` rows. This workflow-only roster is not an exhaustive list of direct native children. Resume only rows reported `resumable`. When the exact run id of an intended direct child is known, inspect it with `subagent({ action: "status", id: "<run-id>" })`; if status identifies the candidate, attempt `subagent({ action: "resume", id: "<run-id>", message: "..." })`. Resume performs the authoritative eligibility check and may reject the attempt. Continue one inside a workflow with `runs.run(key, { resume: "<run-id>", task: "follow-up" })`; each workflow key identifies one result lane, so use a new stable workflow key for every distinct retained resume pass. Same-key calls are reused only when launch parameters are identical, and incompatible parameters are rejected. The revived child keeps its stored agent, model, and tool contract. Start a same-role fallback challenge, labeled as fallback, only when no known candidate exists or resume rejects eligibility. `steer` with `mode: "follow_up"` only queues text for the next `resume` when the child has already completed.
+Lists up to the last 10 retained workflow children from this parent session with explicit `resumable` or `not resumable` rows. This workflow-only roster is not an exhaustive list of direct native children. Resume only rows reported `resumable`. When the exact run id of an intended direct child is known, inspect it with `subagent_status({ id: "<run-id>" })`; if status identifies the candidate, attempt `subagent_resume({ id: "<run-id>", message: "..." })`. Resume performs the authoritative eligibility check and may reject the attempt. Continue one inside a workflow with `runs.run(key, { resume: "<run-id>", task: "follow-up" })`; each workflow key identifies one result lane, so use a new stable workflow key for every distinct retained resume pass. Same-key calls are reused only when launch parameters are identical, and incompatible parameters are rejected. The revived child keeps its stored agent, model, and tool contract. Start a same-role fallback challenge, labeled as fallback, only when no known candidate exists or resume rejects eligibility. `steer` with `mode: "follow_up"` only queues text for the next `resume` when the child has already completed.
 
 ### Refinement overlays
 
 ```typescript
-subagent({ action: "refine", agent: "reviewer" })
-subagent({ action: "refine.show", agent: "reviewer" })
-subagent({ action: "refine.rollback", agent: "reviewer" })
+subagent_refine({ op: "refine", agent: "reviewer" })
+subagent_refine({ op: "show", agent: "reviewer" })
+subagent_refine({ op: "rollback", agent: "reviewer" })
 ```
 
 `refine` builds a bounded project-local guidance overlay for one agent from recent run evidence, using a fresh read-only proposal child; validated guidance is stored under `.pi/subagents/refinements/<agent>.md` with revision snapshots and is injected into that agent's child system prompt for this project. `refine.show` prints the current overlay and history; `refine.rollback` restores the previous revision. Guidance that tries to override safety, policy, tool, output, acceptance, developer, or system instructions is rejected. `/subagents-refine <agent>` is the slash equivalent.
@@ -33,18 +33,16 @@ subagent({ action: "refine.rollback", agent: "reviewer" })
 ### Create an agent
 
 ```typescript
-subagent({
-  action: "create",
-  options: {
-    config: {
-      name: "my-agent",
-      package: "code-analysis",
-      description: "Project-specific implementation helper",
-      systemPrompt: "Your system prompt here.",
-      systemPromptMode: "replace",
-      model: "provider/model-id",
-      tools: "read,grep,find,ls,bash"
-    }
+subagent_agent_edit({
+  op: "create",
+  config: {
+    name: "my-agent",
+    package: "code-analysis",
+    description: "Project-specific implementation helper",
+    systemPrompt: "Your system prompt here.",
+    systemPromptMode: "replace",
+    model: "provider/model-id",
+    tools: "read,grep,find,ls,bash"
   }
 })
 ```
@@ -52,13 +50,11 @@ subagent({
 ### Update an agent
 
 ```typescript
-subagent({
-  action: "update",
+subagent_agent_edit({
+  op: "update",
   agent: "code-analysis.my-agent",
-  options: {
-    config: {
-      thinking: "high"
-    }
+  config: {
+    thinking: "high"
   }
 })
 ```
@@ -66,22 +62,22 @@ subagent({
 ### Delete an agent
 
 ```typescript
-subagent({ action: "delete", agent: "code-analysis.my-agent" })
+subagent_agent_edit({ op: "delete", agent: "code-analysis.my-agent" })
 ```
 
 ### Eject, disable, enable, and reset
 
 ```typescript
 // Copy a bundled builtin/package agent to user scope as an editable custom file.
-subagent({ action: "eject", agent: "reviewer" })
-subagent({ action: "eject", agent: "reviewer", options: { agentScope: "project" } })
+subagent_agent_edit({ op: "eject", agent: "reviewer" })
+subagent_agent_edit({ op: "eject", agent: "reviewer", agentScope: "project" })
 
 // Hide an agent from runtime discovery without deleting it (reversible).
-subagent({ action: "disable", agent: "reviewer" })
-subagent({ action: "enable", agent: "reviewer", options: { agentScope: "project" } })
+subagent_agent_edit({ op: "disable", agent: "reviewer" })
+subagent_agent_edit({ op: "enable", agent: "reviewer", agentScope: "project" })
 
 // Delete the scope's custom agent file and/or settings override, restoring the bundled default.
-subagent({ action: "reset", agent: "reviewer" })
+subagent_agent_edit({ op: "reset", agent: "reviewer" })
 ```
 
 `eject` copies a builtin or package agent verbatim into the user (default) or project agent dir so it can be customized without hunting package files; the copy shadows the original by runtime name. `disable` writes a reversible `agentOverrides.<name>.disabled: true` entry to the user or project settings file. `enable` removes that `disabled` field while keeping any other override fields. `reset` removes the scope's custom file and settings override to restore the bundled default, and refuses if no bundled default exists (use `delete` for purely custom agents). All four take optional `agentScope: "user" | "project"`; project overrides win over user ones, so target the project scope to undo a project-scope disable.
@@ -89,7 +85,7 @@ subagent({ action: "reset", agent: "reviewer" })
 Use management actions when the system needs to create or edit subagents on
 demand without dropping into raw file editing.
 
-Management actions create or update user/project agent files. `config.name` is the local frontmatter name; optional `config.package` registers and looks up the runtime name as `{package}.{name}`. Use the dotted runtime name for `get`, `update`, `delete`, slash commands, and scripted workflow steps. For small agent changes such as a model swap, prefer `subagents.agentOverrides` in settings. Durable `.chain.md` definitions are legacy records, not a current authoring target; use a workflow script file (`workflow: "./path.js"`) or `/prompt-workflow` for repeatable orchestration.
+Management actions create or update user/project agent files. `config.name` is the local frontmatter name; optional `config.package` registers and looks up the runtime name as `{package}.{name}`. Use the dotted runtime name for `get`, `update`, `delete`, slash commands, and scripted workflow steps. For small agent changes such as a model swap, prefer `subagents.agentOverrides` in settings. Durable `.chain.md` definitions are legacy records, not a current authoring target; use a workflow script file (`subagent_workflow({ file: "./path.js" })`) or `/prompt-workflow` for repeatable orchestration.
 
 ## Creating and Editing Agents by File
 

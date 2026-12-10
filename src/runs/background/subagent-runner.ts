@@ -1136,6 +1136,7 @@ export async function runSingleStepInner(
 			sessionDir,
 			model: candidate,
 			sessionName: childSessionName,
+			retryOfOwnSession: attemptIndex > 0,
 			structuredOutput: effectiveStructuredOutput,
 			childWatchdog,
 			watchdogStatus: (event) => watchdogSink?.(event),
@@ -2848,6 +2849,7 @@ export async function runSubagent(
 			hasCommandController: Boolean(toolCallId && retainsChildCommand(supervisorChannelDir(id, step.agent, flatIndex), toolCallId)),
 			currentToolDurationMs: toolDurationMs,
 			currentPath: target.path,
+			currentToolArgs: target.args,
 		})));
 		return true;
 	};

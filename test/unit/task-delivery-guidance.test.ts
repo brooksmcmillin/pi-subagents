@@ -39,6 +39,16 @@ test("compact route is discoverable without unconditional broad reference loadin
 	assert.match(recipe, /Read an advanced branch.*only when its trigger applies/s);
 });
 
+test("packaged council and delivery recipes use the typed tools and validate before launch", () => {
+	for (const file of ["prompts/council.md", "skills/council-mode/SKILL.md"]) {
+		const text = read(file);
+		assert.match(text, /subagent_agents\(\{ search: "council-", capabilities: true \}\)/);
+		assert.match(text, /subagent_workflow\(\{[^}]+validate: true[^}]*\}\)[\s\S]*?subagent_workflow\(\{[^}]+async: true/);
+	}
+	assert.match(recipe, /subagent_agents\(\{ capabilities: true, cwd: CWD, agentScope: SCOPE \}\)/);
+	assert.match(recipe, /subagent_workflow\(\{ async: true, cwd: CWD, script, options: \{ agentScope: SCOPE/);
+});
+
 test("mandatory contracts survive the compact route", () => {
 	for (const pattern of [
 		/Confirm delegation authority/, /Parent owns scope, decisions, acceptance/,

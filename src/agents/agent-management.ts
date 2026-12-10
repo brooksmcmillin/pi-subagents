@@ -32,7 +32,7 @@ import { parseFrontmatter, parseUnquotedList } from "./frontmatter.ts";
 import { resolveEffectiveThinking, THINKING_LEVELS, toModelInfos } from "../shared/model-info.ts";
 import { formatModelConfigurationSource, isUnavailableSubagentModel, knownModelProviders, resolveEffectiveSubagentModel, resolveModelOrigin, resolveModelSelection, resolveSubagentModelOverride, type KnownProviders } from "../runs/shared/model-resolution.ts";
 import { validateToolBudgetConfig } from "../runs/shared/tool-budget.ts";
-import { formatReviewGateLabel, validateAcceptanceInput } from "../runs/shared/acceptance.ts";
+import { formatReviewGateLabel, resolveEffectiveAcceptance, validateAcceptanceInput } from "../runs/shared/acceptance.ts";
 import { CODE_OWNED_EXTERNAL_CLI_ADAPTER_LABEL, isCodeOwnedExternalCliAdapterId, resolveExternalCliRunnerStatus, validateCodeOwnedProfileRunner } from "../runs/shared/external-cli-contract.ts";
 import { resolveExternalCliBinaryAvailability, type ExternalCliBinaryAvailability } from "../runs/shared/external-cli-preflight.ts";
 import type { AcceptanceInput, AgentCapabilitiesSnapshot, AgentCapabilityRow, Details, ExtensionConfig, ToolBudgetConfig } from "../shared/types.ts";
@@ -41,6 +41,7 @@ import { previewDisplayText } from "../shared/display-text.ts";
 import { capabilityCeilingAgentRestrictionSources, isAgentAllowedByCapabilityCeiling, resolveCurrentSubagentCapabilityCeiling } from "../runs/shared/capability-ceiling.ts";
 import { mergeRuntimeAgents, type RuntimeAgentOwner } from "./runtime-agent-registry.ts";
 import { listExternalJobProviders } from "../api/external-job-provider.ts";
+import { toolCall } from "../shared/tool-call.ts";
 
 type ManagementAction = "list" | "get" | "models" | "create" | "update" | "delete" | "eject" | "disable" | "enable" | "reset";
 type ManagementScope = "user" | "project";
@@ -227,7 +228,7 @@ function modelWarning(ctx: ManagementContext, model: string | undefined): string
 	if (!model) return undefined;
 	const found = ctx.modelRegistry.getAvailable().some((m) => `${m.provider}/${m.id}` === model || m.id === model);
 	if (found) return undefined;
-	return `Warning: model '${model}' is not in the current model registry. Run subagent({ action: "models" }) to list valid provider/id selectors, then use the exact provider/id form (bare ids resolve only when unique).`;
+	return `Warning: model '${model}' is not in the current model registry. /subagents-models lists valid provider/id selectors; use the exact provider/id form (bare ids resolve only when unique).`;
 }
 
 function skillsWarning(cwd: string, agent: Pick<AgentConfig, "skills" | "skillPath" | "filePath">): string | undefined {
@@ -469,7 +470,7 @@ function applyAgentConfig(target: AgentConfig, cfg: Record<string, unknown>): st
 			else delete target.tools;
 			if (parsed.mcpDirectTools) target.mcpDirectTools = parsed.mcpDirectTools;
 			else delete target.mcpDirectTools;
-		} else return "config.tools must be a comma-separated string or false when provided.";
+		} else return "config.tools must be one comma-separated string, such as \"read, grep, bash\" (not an array), or false to clear it.";
 	}
 	if (hasKey(cfg, "excludeTools")) {
 		if (cfg.excludeTools === false || cfg.excludeTools === "") delete target.excludeTools;
@@ -489,7 +490,7 @@ function applyAgentConfig(target: AgentConfig, cfg: Record<string, unknown>): st
 			const skills = parseCsv(cfg.skills);
 			if (skills.length) target.skills = skills;
 			else delete target.skills;
-		} else return "config.skills must be a comma-separated string or false when provided.";
+		} else return "config.skills must be one comma-separated string of skill names, such as \"git, testing\" (not an array), or false to clear it.";
 	}
 	if (hasKey(cfg, "skillPath")) {
 		if (cfg.skillPath === false || cfg.skillPath === "") delete target.skillPath;
@@ -587,7 +588,7 @@ function applyAgentConfig(target: AgentConfig, cfg: Record<string, unknown>): st
 			const reads = parseCsv(cfg.reads);
 			if (reads.length) target.defaultReads = reads;
 			else delete target.defaultReads;
-		} else return "config.reads must be a comma-separated string or false when provided.";
+		} else return "config.reads must be one comma-separated string of paths, such as \"README.md, docs/plan.md\" (not an array), or false to clear it.";
 	}
 	if (hasKey(cfg, "progress")) {
 		if (typeof cfg.progress !== "boolean") return "config.progress must be a boolean when provided.";
@@ -757,6 +758,19 @@ function formatAgentCapabilitiesLine(agent: AgentConfig, providerNames: Set<stri
 	return `- ${agent.name} (${agentListMetadata(agent, providerNames, externalCliAvailability)}): Description: ${previewDisplayText(agent.description, 240)}; Tools: ${tools}; Model: ${model}; Thinking: ${thinking}${machine}${acceptance ? `; ${acceptance}` : ""}`;
 }
 
+/** The level the host evaluates on a single-agent launch: the declared default can raise the role's inferred level, never lower it. Chain steps and parallel tasks do not apply the declared default. */
+function effectiveAcceptanceLabel(agent: AgentConfig): string | undefined {
+	if (agent.defaultAcceptance === undefined && !agent.acceptanceRole) return undefined;
+	// External runners return before acceptance is evaluated; their prompt carries the instructions but the host checks nothing.
+	if ((agent.runner?.type ?? "pi") !== "pi") return undefined;
+	const effective = resolveEffectiveAcceptance({
+		agentName: agent.name,
+		...(agent.acceptanceRole ? { acceptanceRole: agent.acceptanceRole } : {}),
+		...(agent.defaultAcceptance !== undefined ? { explicit: agent.defaultAcceptance } : {}),
+	});
+	return `Effective acceptance (single launch): ${effective.level}`;
+}
+
 function formatAcceptanceSummary(agent: AgentConfig): string | undefined {
 	const policy = agent.defaultAcceptance;
 	const summary: string[] = [];
@@ -780,6 +794,8 @@ function formatAcceptanceSummary(agent: AgentConfig): string | undefined {
 		summary.push(`Acceptance: ${policy.level ?? "auto"}${modifiers.length > 0 ? ` (${modifiers.join(", ")})` : ""}`);
 	}
 	if (agent.acceptanceRole) summary.push(`Acceptance role: ${agent.acceptanceRole}`);
+	const effective = effectiveAcceptanceLabel(agent);
+	if (effective) summary.push(effective);
 	return summary.length > 0 ? summary.join("; ") : undefined;
 }
 
@@ -973,6 +989,8 @@ function formatAgentDetail(agent: AgentConfig): string {
 	if (agent.defaultTimeoutMs !== undefined) lines.push(`Timeout: ${agent.defaultTimeoutMs}ms`);
 	if (agent.defaultAcceptance !== undefined) lines.push(`Acceptance: ${typeof agent.defaultAcceptance === "object" ? JSON.stringify(agent.defaultAcceptance) : String(agent.defaultAcceptance)}`);
 	if (agent.acceptanceRole) lines.push(`Acceptance role: ${agent.acceptanceRole}`);
+	const effective = effectiveAcceptanceLabel(agent);
+	if (effective) lines.push(effective);
 	if (agent.source === "builtin") lines.push(`Disabled: ${agent.disabled ? "true" : "false"}`);
 	if (agent.extensions !== undefined) lines.push(`Extensions: ${agent.extensions.length ? agent.extensions.join(", ") : "(none)"}`);
 	if (agent.subagentOnlyExtensions !== undefined) lines.push(`Subagent-only extensions: ${agent.subagentOnlyExtensions.length ? agent.subagentOnlyExtensions.join(", ") : "(none)"}`);
@@ -1031,7 +1049,7 @@ export function handleList(params: ManagementParams, ctx: ManagementContext): Ag
 	];
 	if (shownUnavailableAgents.length) lines.push("", "Unavailable agents (model preflight):", ...shownUnavailableAgents.map((agent) => `${formatLine(agent, providerNameSet)}\n  ${modelAvailability!.get(agent)!.unavailableReason}`));
 	appendRestrictedAgentLines({ lines, agents: shownRestrictedAgents, sources: restrictedSources, providerNames: providerNameSet, formatLine });
-	if (omittedCount > 0) lines.push("", `+${omittedCount} more; narrow with {action:"list", options:{search:"<term>"}}`);
+	if (omittedCount > 0) lines.push("", `+${omittedCount} more; narrow with ${toolCall("subagent_agents", { search: "<term>" })}`);
 	appendExternalJobRegistryLine(lines, [...agents, ...restrictedAgents], providerStatus);
 	appendAgentDiagnosticLines(lines, d.agentDiagnostics);
 	if (proactiveSuggestions.length) lines.push("", ...proactiveSuggestions);
@@ -1316,7 +1334,7 @@ function handleEject(params: ManagementParams, ctx: ManagementContext): AgentToo
 	const runtimeName = source.name;
 	const existingCustom = (scope === "user" ? d.user : d.project).find((a) => a.name === runtimeName);
 	if (existingCustom) {
-		return result(`Agent '${runtimeName}' is already a custom ${scope} agent at ${existingCustom.filePath}. Edit it with { action: "update", agent: "${runtimeName}" } or delete it first.`, true);
+		return result(`Agent '${runtimeName}' is already a custom ${scope} agent at ${existingCustom.filePath}. Edit it with ${toolCall("subagent_agent_edit", { op: "update", agent: runtimeName })} or delete it first.`, true);
 	}
 	if (nameExistsInScope(ctx, scope, runtimeName)) {
 		return result(`An agent named '${runtimeName}' already exists in ${scope} scope. Remove or rename it first.`, true);
@@ -1360,7 +1378,7 @@ function handleDisable(params: ManagementParams, ctx: ManagementContext): AgentT
 	const after = resolveEffectiveAgent(discoverCatalog(ctx), raw).agent;
 	if (after?.disabled === true) {
 		ctx.onAgentsChanged?.();
-		return result(`Disabled agent '${runtimeName}' via ${scope} settings override at ${settingsPath}. It is now hidden from runtime discovery and { action: "list" }.`);
+		return result(`Disabled agent '${runtimeName}' via ${scope} settings override at ${settingsPath}. It is now hidden from runtime discovery and subagent_agents.`);
 	}
 	const winningScope = after?.override ? overrideFieldFile(after.override, "disabled").scope : "project";
 	return result(`Wrote a disabled override for '${runtimeName}' at ${settingsPath}, but the agent is still enabled. A higher-precedence ${winningScope} override is likely winning. Try agentScope: '${winningScope}'.`, true);
@@ -1411,7 +1429,7 @@ function handleReset(params: ManagementParams, ctx: ManagementContext): AgentToo
 	if (!bundled) {
 		const custom = [...d.user, ...d.project].find((a) => a.name === raw || a.name === sanitized);
 		if (custom) {
-			return result(`Agent '${raw}' has no bundled default to reset to. Use { action: "delete", agent: "${custom.name}" } to remove the custom ${custom.source} agent.`, true);
+			return result(`Agent '${raw}' has no bundled default to reset to. Use ${toolCall("subagent_agent_edit", { op: "delete", agent: custom.name })} to remove the custom ${custom.source} agent.`, true);
 		}
 		return result(`Agent '${raw}' not found. Available: ${availableAgentNames(ctx).join(", ") || "none"}.`, true);
 	}

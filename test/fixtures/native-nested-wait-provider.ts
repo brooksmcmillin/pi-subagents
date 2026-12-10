@@ -5,7 +5,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 /** Only the model is scripted: delegation, wait, read, sessions, and runners are native. */
 export default function (pi: ExtensionAPI) {
 	pi.on("tool_execution_update", (event, ctx) => {
-		if (event.toolName === "subagent" && event.args?.action === "wait" && ctx.model?.id.startsWith("arm-")) {
+		if (event.toolName === "subagent_wait" && ctx.model?.id.startsWith("arm-")) {
 			fs.writeFileSync(`${process.env.PI_SUBAGENTS_NATIVE_WAIT_AUDIT}.${ctx.model.id}.release`, "ready");
 		}
 	});
@@ -29,10 +29,8 @@ export default function (pi: ExtensionAPI) {
 					const callArgs = new Map(context.messages.flatMap((message) => message.role === "assistant"
 						? message.content.flatMap((part) => part.type === "toolCall" ? [[part.id, part.arguments as Record<string, unknown>] as const] : [])
 						: []));
-					const subagentResults = (kind: (args: Record<string, unknown>) => boolean) => results.filter((message) => message.toolName === "subagent" && kind(callArgs.get(message.toolCallId) ?? {}));
-					const guides = subagentResults((args) => Object.keys(args).length === 0);
-					const spawned = subagentResults((args) => args.action === undefined && Object.keys(args).length > 0);
-					const waits = subagentResults((args) => args.action === "wait");
+					const spawned = results.filter((message) => message.toolName === "subagent" || message.toolName === "subagent_workflow");
+					const waits = results.filter((message) => message.toolName === "subagent_wait");
 					const reads = results.filter((message) => message.toolName === "read");
 					const call = (name: string, args: ToolCall["arguments"], index = 0) => ({ type: "toolCall" as const, id: `${name}_${results.length}_${index}`, name, arguments: args });
 					if (model.id === "persona") {
@@ -46,25 +44,36 @@ export default function (pi: ExtensionAPI) {
 							await new Promise((resolve) => setTimeout(resolve, 20));
 						}
 						output.content = [{ type: "text", text: "PERSONA_EVIDENCE" }];
-					} else if (!guides.length) {
-						output.content = [call("subagent", {})];
 					} else if (!spawned.length) {
 						output.content = model.id === "reviewer"
-							? [{ type: "text" as const, text: '```js workflow\nreturn await runs.all([{key:"a",agent:"arm-a",task:"Review A"},{key:"b",agent:"arm-b",task:"Review B"}]);\n```' }, call("subagent", { workflow: true, async: true })]
+							? [{ type: "text" as const, text: '```js workflow\nreturn await runs.all([{key:"a",agent:"arm-a",task:"Review A"},{key:"b",agent:"arm-b",task:"Review B"}]);\n```' }, call("subagent_workflow", { async: true })]
 							: Array.from({ length: model.id === "arm-a" ? 2 : 1 }, (_, index) => call("subagent", { agent: "persona", task: `Inspect the assigned code for ${model.id}`, async: true }, index));
 					} else if (!waits.length || (model.id === "arm-b" && waits.length === 1)) {
 						const id = textOf(spawned[0]!).match(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/)?.[0];
 						if (!id) throw new Error("Launch result did not expose its run id");
-						output.content = [call("subagent", model.id === "arm-b" ? { action: "wait", id: waits.length ? id.slice(0, 8) : id, timeoutMs: 20000 } : { action: "wait", all: true, timeoutMs: 20000 })];
+						output.content = [call("subagent_wait", model.id === "arm-b" ? { id: waits.length ? id.slice(0, 8) : id, timeoutMs: 20000 } : { all: true, timeoutMs: 20000 })];
 					} else if (!reads.length) {
 						const references = [...new Set(waits.flatMap((wait) => [...textOf(wait).matchAll(/^Result \[[^\]]+\]: (.+)$/gm)].map((match) => match[1]!)))];
 						if (references.length !== (model.id === "arm-a" ? 2 : 1)) throw new Error(`Missing result references for ${model.id}: ${waits.map(textOf).join("\n")}`);
 						output.content = references.map((reference, index) => call("read", { path: reference }, index));
 					} else {
+						// A wait reply names each run's completion archive, which lists saved child output by path
+						// rather than inline; read those paths before judging the findings, as a model would.
+						const readPaths = new Set(reads.map((message) => callArgs.get(message.toolCallId)?.path));
+						const archivedPaths = reads.flatMap((message) => {
+							try {
+								const archive = JSON.parse(textOf(message)) as { entries?: Array<{ path?: unknown }> };
+								return (archive.entries ?? []).flatMap((entry) => typeof entry.path === "string" ? [entry.path] : []);
+							} catch {
+								return [];
+							}
+						});
+						const unread = [...new Set(archivedPaths)].filter((file) => !readPaths.has(file));
 						const evidence = reads.map(textOf).join("\n");
 						const expected = model.id === "reviewer" ? ["CONSUMED_arm-a: PERSONA_EVIDENCE", "CONSUMED_arm-b: PERSONA_EVIDENCE"] : ["PERSONA_EVIDENCE"];
-						if (!expected.every((value) => evidence.includes(value))) throw new Error(`Missing consumed findings for ${model.id}: ${evidence.slice(0, 4000)}`);
-						output.content = [{ type: "text", text: `CONSUMED_${model.id}: PERSONA_EVIDENCE` }];
+						if (unread.length) output.content = unread.map((file, index) => call("read", { path: file }, index));
+						else if (!expected.every((value) => evidence.includes(value))) throw new Error(`Missing consumed findings for ${model.id}: ${evidence.slice(0, 4000)}`);
+						else output.content = [{ type: "text", text: `CONSUMED_${model.id}: PERSONA_EVIDENCE` }];
 					}
 					output.stopReason = output.content.some((part) => part.type === "toolCall") ? "toolUse" : "stop";
 					fs.appendFileSync(process.env.PI_SUBAGENTS_NATIVE_WAIT_AUDIT!, JSON.stringify({ model: model.id, content: output.content }) + "\n");
