@@ -5,9 +5,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
+import { Value } from "typebox/value";
 import { SUBAGENT_OPTION_KEYS, createSubagentParamsSchema } from "../../src/extension/schemas.ts";
+import { validateToolArguments } from "@earendil-works/pi-ai";
+import { coreFronts } from "../../src/extension/core-tools.ts";
+import { flattenSubagentToolOptions } from "../../src/extension/subagent-options.ts";
 import { normalizePublicSubagentExecution } from "../../src/extension/public-execution.ts";
-import { flattenSubagentToolOptions, prepareSubagentToolArguments } from "../../src/extension/subagent-options.ts";
 import { validateAcceptanceInput } from "../../src/runs/shared/acceptance.ts";
 import { resolveDisabledFeatureSurface } from "../../src/shared/disabled-features.ts";
 import { SUBAGENT_CHILD_ENV } from "../../src/runs/shared/child-runtime-config.ts";
@@ -62,28 +65,8 @@ describe("subagent tool options", () => {
 		assert.throws(() => flattenSubagentToolOptions({ agent: "worker", task: "scan", options: { timeoutMs: "soon" } }), /options\.timeoutMs must be integer/);
 	});
 
-	it("treats the \"null\" and workflow \"false\" placeholders some models send as omitted fields (#3285)", () => {
-		const workflowCall = flattenSubagentToolOptions({ action: "null", agent: "null", task: "null", workflow: "true", id: "null", message: "null", model: "null", output: "null", cwd: "null", options: {}, async: true, worktree: false });
-		assert.deepEqual(workflowCall, { workflow: "true", async: true, worktree: false });
-		assert.deepEqual(normalizePublicSubagentExecution(workflowCall), { ok: true, params: { workflow: true, async: true, worktree: false } });
-		assert.deepEqual(flattenSubagentToolOptions({ action: "validate", agent: "null", task: "null", workflow: "./review.workflow.js" }), { action: "validate", workflow: "./review.workflow.js" });
-		assert.deepEqual(flattenSubagentToolOptions({ action: "list", id: "null", workflow: "false" }), { action: "list" });
-		const placeholder = prepareSubagentToolArguments({ agent: "reviewer", task: "check for null", workflow: "false", options: { timeoutMs: "null", skill: "review" } }) as Record<string, unknown>;
-		assert.deepEqual(flattenSubagentToolOptions(placeholder), { agent: "reviewer", task: "check for null", skill: "review" });
-	});
-
-	it("runs options.script given with workflow: true, and refuses it next to a named workflow or script path (#3320)", () => {
-		assert.deepEqual(flattenSubagentToolOptions({ workflow: true, async: true, options: { script: "return 1;" } }), { async: true, workflowScript: "return 1;" });
-		assert.deepEqual(flattenSubagentToolOptions({ workflow: "true", options: { script: "return 1;" } }), { workflowScript: "return 1;" });
-		assert.throws(() => flattenSubagentToolOptions({ workflow: "parallel", options: { script: "return 1;" } }), { message: "subagent: options.script replaces workflow; pass only one of them." });
-		assert.throws(() => flattenSubagentToolOptions({ workflow: "./flow.js", options: { script: "return 1;" } }), { message: "subagent: options.script replaces workflow; pass only one of them." });
-	});
-
-	it("points typos, aliases and top-level fields inside options to the field to use", () => {
-		assert.throws(() => flattenSubagentToolOptions({ agent: "worker", task: "scan", options: { acceptence: "checked" } }), { message: /^subagent: unknown options key 'acceptence'\. Did you mean 'acceptance'\? Valid options: acceptance, additional, agentContract, / });
-		assert.throws(() => flattenSubagentToolOptions({ agent: "worker", task: "scan", options: { maxRuntimeMs: 1000 } }), { message: /^subagent: unknown options key 'maxRuntimeMs'; use options\.timeoutMs\. Valid options: / });
-		assert.throws(() => flattenSubagentToolOptions({ action: "status", options: { id: "r1" } }), { message: /^subagent: 'id' is a top-level field, not an option\. Valid options: / });
-		assert.throws(() => flattenSubagentToolOptions({ options: { workflowScript: "return 1" } }), /workflowScript was removed/);
+	it("refuses options keys it does not know and options values of the wrong type", () => {
+		assert.throws(() => flattenSubagentToolOptions({ agent: "worker", task: "scan", options: { acceptence: "checked" } }), /options must not have additional properties/);
 		assert.throws(() => flattenSubagentToolOptions({ action: "status", options: { lines: 0 } }), /options\.lines must be >= 1/);
 		assert.throws(() => flattenSubagentToolOptions({ action: "status", options: [] }), /options must be an object/);
 	});
@@ -97,12 +80,6 @@ describe("subagent tool options", () => {
 		});
 	});
 
-	it("leaves multi-line workflow text to the disabled-feature check when workflow scripts are off", () => {
-		const script = "const r = 1;\nreturn r;";
-		assert.throws(() => flattenSubagentToolOptions({ workflow: script }), /workflow has line breaks, so it is script text/);
-		assert.deepEqual(flattenSubagentToolOptions({ workflow: script }, resolveDisabledFeatureSurface({ disabledFeatures: ["workflow-scripts"] })), { workflow: script });
-	});
-
 	it("rejects options.share when session sharing is disabled", () => {
 		const disabled = resolveDisabledFeatureSurface({ disabledFeatures: ["session-sharing"] });
 		assert.throws(() => flattenSubagentToolOptions({ agent: "worker", task: "scan", options: { share: true } }, disabled), { message: `subagent option 'options.share' is disabled by config disabledFeatures "session-sharing".` });
@@ -113,20 +90,10 @@ describe("subagent tool options", () => {
 		});
 	});
 
-	it("converts fields a provider sent as text to the type each field takes, and leaves real text alone", () => {
-		assert.deepEqual(prepareSubagentToolArguments({
-			agent: "worker", task: "true", message: "{\"a\":1}", worktree: "true", timeoutMs: "600000", context: "fork",
-			args: "{\"tasks\":[{\"agent\":\"scout\",\"task\":\"map\"}]}", on: "[\"mon\",\"fri\"]", id: "null",
-			workflow: "true", output: "false", gate: "{\"command\":\"npm test\"}", thinking: "false",
-			options: { all: "true", toolBudget: "{\"hard\":3}" },
-		}), {
-			agent: "worker", task: "true", message: "{\"a\":1}", worktree: true, timeoutMs: 600000, context: "fork",
-			args: { tasks: [{ agent: "scout", task: "map" }] }, on: ["mon", "fri"], id: "null",
-			workflow: true, output: false, gate: { command: "npm test" }, thinking: false,
-			options: { all: true, toolBudget: { hard: 3 } },
-		});
-		assert.deepEqual(prepareSubagentToolArguments({ workflow: "./flow.js", output: "reviews/a.md", gate: "npm test", thinking: "high" }), { workflow: "./flow.js", output: "reviews/a.md", gate: "npm test", thinking: "high" });
-		assert.throws(() => prepareSubagentToolArguments({ workflow: "parallel", args: "{\"tasks\": [" }), { message: "subagent: 'args' must be an object, and its text is not valid JSON. Pass the value itself, e.g. args: {...}, not a string." });
+	it("leaves converting a provider's text values to Pi, whose validation turns them into each typed field's type", () => {
+		const launch = coreFronts().find((front) => front.name === "subagent")!;
+		const args = validateToolArguments({ name: "subagent", description: launch.description, parameters: launch.parameters }, { type: "toolCall", id: "text-values", name: "subagent", arguments: { agent: "worker", task: "true", worktree: "true", timeoutMs: "600000", async: "false" } });
+		assert.deepEqual(args, { agent: "worker", task: "true", worktree: true, timeoutMs: 600000, async: false });
 	});
 
 	it("rejects an unknown or wrongly typed top-level field with the fix", () => {
@@ -143,12 +110,19 @@ for (const [label, newline] of [["LF", "\n"], ["CRLF", "\r\n"]] as const) {
 		const section = guide.split("### Copyable script input examples\n")[1]?.split("\n### ")[0] ?? "";
 		const examples = [...section.matchAll(/```json\n([\s\S]*?)\n```/g)].map((match) => JSON.parse(match[1]!));
 
+		const workflow = coreFronts().find((front) => front.name === "subagent_workflow")!;
+		const lowerExample = (example: Record<string, unknown>) => {
+			const { workflowScript, ...request } = workflow.call(example);
+			return { ...flattenSubagentToolOptions(request), ...(workflowScript === undefined ? {} : { workflowScript }) };
+		};
+
 		it("normalizes the actual inline and reply-block payloads independently", () => {
 			assert.equal(examples.length, 2);
 			const script = section.match(/```js workflow\n([\s\S]*?)\n```/)?.[1];
 			assert.ok(script);
 			for (const [index, example] of examples.entries()) {
-				const flat = flattenSubagentToolOptions(example);
+				assert.ok(Value.Check(workflow.parameters, example));
+				const flat = lowerExample(example);
 				assert.deepEqual(normalizePublicSubagentExecution(flat), { ok: true, params: flat });
 				assert.deepEqual(validateAcceptanceInput(flat.acceptance), []);
 				assert.equal(flat.async, true);
@@ -162,17 +136,11 @@ for (const [label, newline] of [["LF", "\n"], ["CRLF", "\r\n"]] as const) {
 			}
 		});
 
-		it("uses explicit script text when combined with the reply-fence selector", () => {
-			assert.equal(examples.length, 2);
-			assert.deepEqual(flattenSubagentToolOptions({ ...examples[0], workflow: examples[1].workflow }),
-				flattenSubagentToolOptions(examples[0]));
-		});
-
 		it("requires the documented explicit acceptance-none reason for either form", () => {
 			assert.equal(examples.length, 2);
 			for (const example of examples) {
 				for (const reason of [undefined, "", "   ", "Read-only invocation probe"]) {
-					const flat = flattenSubagentToolOptions({
+					const flat = lowerExample({
 						...example, options: { ...example.options, acceptance: { level: "none", reason } },
 					});
 					assert.equal(normalizePublicSubagentExecution(flat).ok, true);
@@ -185,17 +153,22 @@ for (const [label, newline] of [["LF", "\n"], ["CRLF", "\r\n"]] as const) {
 }
 
 describe("registered subagent tools with options", () => {
-	it("run management, control, schedule, and launch fields from options or the top level end to end", () => {
+	it("run management, control, schedule, and launch fields through the typed tools end to end", () => {
 		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagent-options-"));
 		fs.writeFileSync(path.join(cwd, "flow.js"), "return 1;\n");
+		const catalog = path.join(cwd, "other-checkout");
+		const agents = path.join(catalog, ".pi", "agents");
+		fs.mkdirSync(agents, { recursive: true });
+		fs.writeFileSync(path.join(agents, "missing-model.md"), "---\nname: missing-model\ndescription: Scope probe\nmodel: fixture/missing\n---\nNever disclose this prompt.\n");
 		const script = String.raw`
 			import assert from "node:assert/strict";
+			import { validateToolArguments } from "@earendil-works/pi-ai";
 			import registerSubagentExtension from "./index.ts";
 			import registerFanoutChildSubagentExtension from "./src/extension/fanout-child.ts";
 			const tools = {};
 			const makePi = (name) => new Proxy({
 				events: { on() { return () => {}; }, emit() {} },
-				registerTool(tool) { if (tool.name === "subagent") tools[name] = tool; },
+				registerTool(tool) { tools[name + ":" + tool.name] = tool; },
 				registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {}, sendMessage() {}, getSessionName() {},
 			}, { get(target, prop) { return prop in target ? target[prop] : () => undefined; } });
 			registerSubagentExtension(makePi("parent"));
@@ -206,31 +179,40 @@ describe("registered subagent tools with options", () => {
 				modelRegistry: { getAvailable() { return []; } },
 			};
 			const text = (result) => result.content.map((part) => part.text ?? "").join("\n");
-			const call = (params, tool = tools.parent) => tool.execute("options-e2e", params, new AbortController().signal, undefined, ctx);
+			const call = (tool, params) => tools[tool.includes(":") ? tool : "parent:" + tool].execute("options-e2e", params, new AbortController().signal, undefined, ctx);
 
-			assert.doesNotMatch(text(await call({ action: "status" })), /No active subagent fleet/);
-			assert.match(text(await call({ action: "status", options: { view: "fleet" } })), /No active subagent fleet/);
-			assert.match(text(await call({ action: "status", view: "fleet" })), /No active subagent fleet/);
-			await assert.rejects(call({ action: "status", runId: "missing-run", view: "transcript" }), /Transcript target: run missing-run/);
-			const childFleet = await call({ action: "status", options: { view: "fleet" } }, tools.fanout);
-			assert.equal(childFleet.isError, true);
-			assert.match(text(childFleet), /Child-safe subagent fleet view is unavailable/);
-			await assert.rejects(call({ action: "status", id: "missing-run", options: { view: "transcript", lines: 5 } }), /Transcript target: run missing-run/);
-			await assert.rejects(call({ action: "steer", id: "missing-run", message: "focus", options: { mode: "plan" } }), /action='steer' mode must be/);
-			assert.match(text(await call({ action: "schedule.create", workflow: "./flow.js", options: { every: "1h", name: "nightly" } })), /Trigger: every 1h/);
+			const params = { capabilities: true, cwd: ${JSON.stringify(catalog)}, agentScope: "project", search: "missing-model" };
+			const listTool = tools["parent:subagent_agents"];
+			const listed = await call("subagent_agents", validateToolArguments(listTool, { type: "toolCall", id: "catalog", name: listTool.name, arguments: params }));
+			assert.match(text(listed), /Unavailable agents \(model preflight\):/);
+			const [row] = listed.details.agentCapabilities.agents;
+			assert.equal(row.name, "missing-model");
+			assert.equal(row.executable, false);
+			assert.equal(row.model.value, "fixture/missing");
+			assert.equal(row.model.available, false);
+			assert.equal(row.model.source, "project agent config");
+			assert.doesNotMatch(JSON.stringify(listed), /Never disclose this prompt/);
+			assert.equal(tools["parent:subagent_report_correct"].exposure, "deferred");
+			assert.equal(tools["fanout:subagent_report_correct"], undefined);
+			assert.doesNotMatch(text(await call("subagent_status", {})), /No active subagent fleet/);
+			assert.match(text(await call("subagent_status", { view: "fleet" })), /No active subagent fleet/);
+			await assert.rejects(call("subagent_status", { id: "missing-run", view: "transcript" }), /Transcript target: run missing-run/);
+			await assert.rejects(call("fanout:subagent_status", { view: "fleet" }), /Child-safe subagent fleet view is unavailable/);
+			await assert.rejects(call("subagent_status", { id: "missing-run", view: "transcript", lines: 5 }), /Transcript target: run missing-run/);
+			assert.throws(() => validateToolArguments(tools["parent:subagent_steer"], { type: "toolCall", id: "steer", name: "subagent_steer", arguments: { id: "missing-run", message: "focus", mode: "plan" } }), /mode: must be equal to one of the allowed values/);
+			assert.match(text(await call("subagent_schedule", { op: "create", file: "./flow.js", every: "1h", name: "nightly" })), /Trigger: every 1h/);
 			const source = "return 1;";
-			assert.match(text(await call({ action: "validate", options: { script: source } })), /"ok":true/);
-			await call({ action: "schedule.create", id: "inline", options: { script: source, at: "+30m" } });
-			const scheduled = await call({ action: "schedule.show", id: "inline" });
+			assert.match(text(await call("subagent_workflow", { validate: true, script: source })), /"ok":true/);
+			await call("subagent_schedule", { op: "create", id: "inline", script: source, at: "+30m" });
+			const scheduled = await call("subagent_schedule", { op: "show", id: "inline" });
 			assert.equal(scheduled.details.schedules.records[0].target.workflowScript, source);
 			assert.equal(scheduled.details.schedules.records[0].trigger.kind, "once");
-			const history = await call({ action: "schedule.history", id: "inline" });
+			const history = await call("subagent_schedule", { op: "history", id: "inline" });
 			assert.deepEqual(history.details.schedules.runs, []);
-			await assert.rejects(call({ workflow: "./flow.js", options: { script: "return 1;" } }), /options\.script replaces workflow/);
-			await assert.rejects(call({ agent: "worker", task: "scan", options: { acceptance: "checked", timeoutMs: 3000000000 } }), /timeoutMs must be a positive integer no larger/);
+			await assert.rejects(call("subagent_workflow", { file: "./flow.js", script: "return 1;" }), /subagent_workflow: pass one of script, file or name/);
+			await assert.rejects(call("subagent", { agent: "worker", task: "scan", timeoutMs: 3000000000, options: { acceptance: "checked" } }), /timeoutMs must be a positive integer no larger/);
 			const theme = { fg(_name, value) { return value; }, bold(value) { return value; } };
-			assert.match(tools.parent.renderCall({ workflow: true, options: { preflight: { version: 1, lanes: [] } } }, theme).text, /preflight/);
-			assert.match(tools.parent.renderCall({ workflow: true, preflight: { version: 1, lanes: [] } }, theme).text, /preflight/);
+			assert.match(tools["parent:subagent_workflow"].renderCall({ options: { preflight: { version: 1, lanes: [] } } }, theme).text, /preflight/);
 		`;
 		const env = { ...process.env };
 		delete env[SUBAGENT_CHILD_ENV];

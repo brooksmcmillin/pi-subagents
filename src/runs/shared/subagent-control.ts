@@ -9,11 +9,14 @@ import type {
 import { isToolTimeoutExempt } from "./tool-timeout.ts";
 import { createHash } from "node:crypto";
 import { previewDisplayText } from "../../shared/display-text.ts";
+import { toolCall } from "../../shared/tool-call.ts";
 
 const CONTROL_EVENT_TYPES: ControlEventType[] = ["active_long_running", "needs_attention"];
 const CONTROL_NOTIFICATION_CHANNELS: ControlNotificationChannel[] = ["event", "async", "intercom"];
 const DEFAULT_NOTIFY_ON: ControlEventType[] = ["active_long_running", "needs_attention"];
 export const CHECK_IN_INTERVAL_MS = 30 * 60_000;
+// Matches the 60-character command preview the runners store for an open tool call, so a notice grows by at most one short line.
+const CONTROL_TOOL_ARGS_PREVIEW_CHARS = 60;
 
 export const DEFAULT_CONTROL_CONFIG: ResolvedControlConfig = {
 	enabled: true,
@@ -143,6 +146,7 @@ export function buildControlEvent(input: {
 	hasCommandController?: boolean;
 	currentToolDurationMs?: number;
 	currentPath?: string;
+	currentToolArgs?: string;
 	elapsedMs?: number;
 	recentFailureSummary?: string;
 	workflowKey?: string;
@@ -177,7 +181,8 @@ export function buildControlEvent(input: {
 		...(input.hasCommandController !== undefined ? { hasCommandController: input.hasCommandController } : {}),
 		...(input.currentToolDurationMs !== undefined ? { currentToolDurationMs: input.currentToolDurationMs } : {}),
 		...(input.currentPath ? { currentPath: input.currentPath } : {}),
-		...(elapsedMs === undefined ? {} : { elapsedMs }),
+		...(input.currentToolArgs ? { currentToolArgs: previewDisplayText(input.currentToolArgs, CONTROL_TOOL_ARGS_PREVIEW_CHARS) } : {}),
+		...(elapsedMs !== undefined ? { elapsedMs } : {}),
 		...(input.recentFailureSummary ? { recentFailureSummary: input.recentFailureSummary } : {}),
 		...(input.workflowKey ? { workflowKey: input.workflowKey } : {}),
 		...(input.phase ? { phase: input.phase } : {}),
@@ -230,12 +235,12 @@ export function formatControlNudge(event: ControlEvent): string {
 export function formatControlNoticeMessage(event: ControlEvent, childIntercomTarget?: string): string {
 	if (event.reason === "check_in") {
 		const id = event.runId.slice(0, 8);
-		return `${event.agent} ${id} has been running ${Math.round((event.elapsedMs ?? 0) / 60_000)} min. Check it: subagent({action:"status", id:"${id}"}); steer or stop it if it's stuck.`;
+		return `${event.agent} ${id} has been running ${Math.round((event.elapsedMs ?? 0) / 60_000)} min. Check it: ${toolCall("subagent_status", { id })}; steer or stop it if it's stuck.`;
 	}
 	const runTarget = event.runId;
 	const nudgeMessage = formatControlNudge(event);
-	const steerCommand = `subagent({ action: "steer", id: "${runTarget}", message: ${JSON.stringify(nudgeMessage)}${event.index !== undefined ? `, options: { index: ${event.index} }` : ""} })`;
-	const nestedResumeCommand = `subagent({ action: "resume", id: "${runTarget}", message: ${JSON.stringify(nudgeMessage)} })`;
+	const steerCommand = toolCall("subagent_steer", { id: runTarget, message: nudgeMessage, index: event.index });
+	const nestedResumeCommand = toolCall("subagent_resume", { id: runTarget, message: nudgeMessage });
 	const facts = formatLongRunningFacts(event);
 	const head = (title: string) => [
 		`${title}: ${event.agent}`,
@@ -243,7 +248,8 @@ export function formatControlNoticeMessage(event: ControlEvent, childIntercomTar
 		`Signal: ${event.message}`,
 		facts ? `Facts: ${facts}` : undefined,
 	];
-	const status = `Status: subagent({ action: "status", id: "${runTarget}" })`;
+	const status = `Status: ${toolCall("subagent_status", { id: runTarget })}`;
+	const interrupt = `Interrupt: ${toolCall("subagent_stop", { ids: [runTarget], interrupt: true })}`;
 	const lines = (items: Array<string | undefined>) => items.filter((line): line is string => Boolean(line)).join("\n");
 	if (event.type === "active_long_running") {
 		return lines([
@@ -253,24 +259,25 @@ export function formatControlNoticeMessage(event: ControlEvent, childIntercomTar
 			`Routed live nested nudge: ${nestedResumeCommand}`,
 			childIntercomTarget ? `Direct intercom target: ${childIntercomTarget}` : undefined,
 			status,
-			`Interrupt: subagent({ action: "interrupt", id: "${runTarget}" })`,
+			interrupt,
 		]);
 	}
 
 	if (event.reason === "tool_open_threshold" && event.currentTool === "bash") {
-		const command = (label: string, action: string) => `${label}: subagent(${JSON.stringify({ action, id: runTarget, options: { ...(event.index !== undefined ? { index: event.index } : {}), toolCallId: event.toolCallId } })})`;
+		const command = (label: string, op: string) => `${label}: ${toolCall("subagent_child_command", { op, id: runTarget, index: event.index, toolCallId: event.toolCallId })}`;
 		return lines([
 			...head("Subagent needs attention"),
+			event.currentToolArgs ? `Running: ${event.currentToolArgs}` : undefined,
 			"Hint: Inspect the running command and recent output before nudging. A queued steer does not cancel an in-flight bash call. A dev server or watch command may intentionally never return. Elapsed time alone does not prove the command is stuck.",
-			"Recovery: For a local Pi child explicitly granted subagent_command, yield a needed persistent command or cancel the exact incorrect command, then steer the child. Query command.status to confirm the result. If command controls are unavailable, inspect partial changes and interruption scope before interrupt/resume; interrupt is run-scoped and may affect siblings.",
-			...(event.toolCallId && event.hasCommandController ? [command("Command", "command.status"), command("Yield", "command.yield"), command("Cancel", "command.cancel")] : []),
+			"Recovery: For a local Pi child explicitly granted subagent_command, yield a needed persistent command or cancel the exact incorrect command, then steer the child. Query the command's status to confirm the result. If command controls are unavailable, inspect partial changes and interruption scope before interrupt/resume; interrupt is run-scoped and may affect siblings.",
+			...(event.toolCallId && event.hasCommandController ? [command("Command", "status"), command("Yield", "yield"), command("Cancel", "cancel")] : []),
 			status,
-			`Transcript: subagent({ action: "status", id: "${runTarget}", options: { view: "transcript"${event.index !== undefined ? `, index: ${event.index}` : ""} } })`,
+			`Transcript: ${toolCall("subagent_status", { id: runTarget, view: "transcript", index: event.index })}`,
 		]);
 	}
 
 	const supervisorHint = event.reason === "supervisor_request"
-		? "Supervisor request: reply to the pending request. If subagent status lists no child question, check intercom pending because an external intercom tool may own the request."
+		? "Supervisor request: reply to the pending request. If subagent_status lists no child question, check intercom pending because an external intercom tool may own the request."
 		: undefined;
 	return lines([
 		...head("Subagent needs attention"),
@@ -281,7 +288,7 @@ export function formatControlNoticeMessage(event: ControlEvent, childIntercomTar
 		`Routed live nested nudge: ${nestedResumeCommand}`,
 		childIntercomTarget ? `Direct intercom target: ${childIntercomTarget}` : undefined,
 		status,
-		`Interrupt: subagent({ action: "interrupt", id: "${runTarget}" })`,
+		interrupt,
 	]);
 }
 

@@ -393,6 +393,8 @@ export interface ControlEvent {
 	hasCommandController?: boolean;
 	currentToolDurationMs?: number;
 	currentPath?: string;
+	/** Bounded, display-safe preview of the open tool call's arguments; the bash open-tool notice shows it as the running command. */
+	currentToolArgs?: string;
 	elapsedMs?: number;
 	recentFailureSummary?: string;
 	workflowKey?: string;
@@ -1450,29 +1452,11 @@ export interface AgentCapabilityRow {
 	extensions?: { names?: string[]; subagentOnly?: string[]; skills?: string[] };
 }
 
-export interface GuideSummary {
-	tokens: number;
-	launch: string[];
-	manage: string[];
-	agents: string[];
-	again?: boolean;
-	attached?: boolean;
-}
-
-export interface GuideTopicView {
-	title: string;
-	lead: string;
-}
-
 export interface Details {
 	/** An immutable amendment, never a replacement source-run result. */
 	reportCorrection?: import("../runs/shared/report-correction.ts").ReportCorrection;
 	commands?: import("../runs/shared/child-commands.ts").ChildCommandSnapshot[];
 	mode: SubagentResultMode | "management";
-	taught?: string[];
-	guide?: GuideSummary;
-	heldLaunch?: string;
-	guideTopic?: GuideTopicView;
 	workflowReceiptPath?: string;
 	runId?: string;
 	/** Host tool-call id retained when it differs from the internal run id. */
@@ -1854,8 +1838,21 @@ export interface HerdrCoreLocalMachineReference {
 	cwd: string;
 }
 
+/** A remote Herdr Core machine (`hc machine ls`), reached through this Pi's own core with `terminal.run { on }`. `id` is the hc machine id and `on` its name, which prefixes every terminal address there (`<on>/tN`). `target` is the machine's ssh target, used for the bridge runtime directory and socket forward. `socket` and `parentTerminal` are this Pi's own core socket and terminal. `cwd` is the directory on that machine. */
+export interface HerdrCoreRemoteMachineReference {
+	provider: "herdr-core";
+	id: string;
+	on: string;
+	target: string;
+	socket: string;
+	parentTerminal: string;
+	cwd: string;
+}
+
+export type HerdrCoreMachineReference = HerdrCoreLocalMachineReference | HerdrCoreRemoteMachineReference;
+
 /** Where a placed native Pi child runs. A reference without `target` is on this machine. */
-export type PlacementMachineReference = HerdrMachineReference | HerdrLocalMachineReference | HerdrCoreLocalMachineReference | RexMachineReference;
+export type PlacementMachineReference = HerdrMachineReference | HerdrLocalMachineReference | HerdrCoreMachineReference | RexMachineReference;
 
 export interface ExternalCliMachineStatus extends HerdrMachineReference {
 	remoteGit?: HerdrRemoteGitStatus;

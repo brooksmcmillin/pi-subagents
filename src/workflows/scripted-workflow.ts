@@ -7,6 +7,7 @@ import { HOST_STEP_MAX_COUNT } from "../runs/shared/host-step-status.ts";
 import { describeGateAcceptanceConflict, parseGateInput } from "../runs/shared/acceptance.ts";
 import { REQUIRE_LAUNCHER_SCOPE_ERROR } from "../runs/shared/runner-launcher.ts";
 import type { AcceptanceRecoveryMetadata, HostStepNode, SingleResult, WorkflowScriptFailureKind } from "../shared/types.ts";
+import { toolCall } from "../shared/tool-call.ts";
 import { normalizeWorkflowHostCommandParams, type WorkflowHostCommandParams, type WorkflowHostCommandResult } from "./host-command.ts";
 
 const KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -1151,7 +1152,7 @@ export function validateWorkflowScript(script: string, options: WorkflowScriptVa
 		// A path passed where source is expected parses as a regex or a stray token. Keep the parser's
 		// message too: a one-token script can also be a real syntax error.
 		const message = /^\S+$/.test(source) && (/^(?:~|\.{1,2})?\//.test(source) || /\.(?:[cm]?[jt]s|json)$/.test(source))
-			? `${parserMessage}. The script looks like a file path ('${source}'): options.script takes the script's source text; pass a script file as workflow: "${source}".`
+			? `${parserMessage}. The script looks like a file path ('${source}'): script takes the script's source text; pass a script file as ${toolCall("subagent_workflow", { file: source })}.`
 			: parserMessage;
 		const lines = script.split(/\r\n|[\n\r\u2028\u2029]/);
 		const line = typeof location?.line === "number" ? Math.min(lines.length, Math.max(1, location.line - 1)) : undefined;
@@ -1521,7 +1522,13 @@ export async function runWorkflowScript(options: RunWorkflowScriptOptions): Prom
 				clearTimeout(assemblyFlushTimer);
 				assemblyFlushTimer = undefined;
 			}
-			childController.abort("error" in outcome ? outcome.error : new Error("Workflow script completed."));
+			const endError = "error" in outcome ? outcome.error : new Error("Workflow script completed.");
+			// A child still running when the script ends is stopped with it. Record it before the result is assembled,
+			// because its own settlement arrives after the final notice and would otherwise be missing from it.
+			for (const key of launches.keys()) {
+				if (!children.has(key) && !stoppedLaunches.has(key)) children.set(key, stoppedChildResult(key, endError.message));
+			}
+			childController.abort(endError);
 			void Promise.allSettled([...steers.values(), ...hostCalls.values()].map(({ promise }) => promise)).then(() => {
 				if (settled) return;
 				settled = true;

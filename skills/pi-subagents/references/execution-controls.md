@@ -34,7 +34,7 @@ An agent may set `runner.type: external-job` with a non-empty `provider` and opt
 
 External job profiles are async-only. The provider owns the remote job and Pi owns the async run record. Status persists provider name, provider job id, prompt digest, provider options, handle/conversation URLs when supplied, result artifact path, last known state, and provider failure code/message. Recovery uses existing provider job metadata to call `reattach` and `result`; it refuses to redispatch a prompt when the persisted provider job does not match the prompt digest.
 
-External job profiles do not support foreground/clarify, live steer or native session resume, Pi models/tools/extensions/skills, tool budgets, structured output, native child permissions, or Pi child sessions. Completed external-job runs can use `action: "resume"` for provider follow-up when the registered provider exposes `followUp(input)`; running jobs must finish first, and providers without follow-up support fail closed with an update/reload message. Capacity conflicts fail closed and include the blocking provider job id when the provider supplies it.
+External job profiles do not support foreground/clarify, live steer or native session resume, Pi models/tools/extensions/skills, tool budgets, structured output, native child permissions, or Pi child sessions. Completed external-job runs can use `subagent_resume` for provider follow-up when the registered provider exposes `followUp(input)`; running jobs must finish first, and providers without follow-up support fail closed with an update/reload message. Capacity conflicts fail closed and include the blocking provider job id when the provider supplies it.
 
 ### Single agent
 
@@ -53,7 +53,7 @@ must resume it by key.
 
 ### Forked context
 
-Pass this source as `options.script` (see [Scripted workflows](#scripted-workflows)):
+Pass this source as `script` (see [Scripted workflows](#scripted-workflows)):
 
 ```js
 return runs.run("oracle-check", { agent: "oracle", task: "Review my current direction and challenge assumptions.", context: "fork" });
@@ -82,12 +82,12 @@ workflow whenever the parent is starting a coordinated wave, such as multiple
 reviews, review plus gate monitor, worker then monitor setup, cross-repo prep
 lanes, or a fanout that the parent will consume together.
 
-Put the JavaScript source in `options.script` and omit `workflow`. Validate
-first with `subagent({ action: "validate", options: { script } })`; after it
-passes, launch with `subagent({ async: true, options: { script } })` using the
-same source and workflow inputs. Use `workflow: "./path/to/script.js"` instead
+Put the JavaScript source in `subagent_workflow`’s `script` field. Validate
+first with `subagent_workflow({ validate: true, script })`; after it
+passes, launch with `subagent_workflow({ async: true, script })` using the
+same source and workflow inputs. Use `file: "./path/to/script.js"` instead
 for a script file. Workflow code snippets below show source to pass in
-`options.script`, not fences to send in a reply.
+`script`, not fences to send in a reply.
 
 ```js
 const scan = await runs.run("scan", { label: "Map target behavior", agent: "scout", task: "Map the target" });
@@ -108,7 +108,7 @@ For a typed post-run check, pass the object form `gate: { command, output: "json
 
 If omitted, acceptance is inferred from role, mode, and risk. Use `level: "checked"` for ordinary writer evidence and `level: "verified"` when the runtime should run explicit validation commands. Independent review is orthogonal: use `review: { required: true, agent: "reviewer" }`; reviewer/read-only calls omit `acceptance`. `review-required` means evidence passed but review is pending; `reviewed` means an independent review found no blockers. Never request `level: "reviewed"`; it is recognized only so preflight can return an actionable correction. Disable gates with `{ level: "none", reason: "..." }`; bare `"none"` is rejected and `false` is only a deprecated shorthand. Child-reported command success is evidence, not runtime verification.
 
-Completed workflow children from this parent session stay addressable as retained children. `subagent({ action: "children.list" })` lists up to the last 10 with run ids and reports each row as `resumable` or `not resumable` with a reason. This workflow-only roster is not an exhaustive list of direct native children. Resume only rows reported `resumable`. When the exact run id of an intended direct child is known, inspect it with `subagent({ action: "status", id: "<run-id>" })`; if status identifies the candidate, attempt `subagent({ action: "resume", id: "<run-id>", message: "..." })`. Resume performs the authoritative eligibility check and may reject the attempt. For a retained-child challenge, use `resume` instead of `steer` when the child is complete. Launch a same-role fallback challenge, labeled as fallback, only when no known candidate exists or resume rejects eligibility. A later workflow continues a resumable child with `runs.run(key, { resume: "<run-id>", task: "follow-up" })`. Inside a workflow script, awaiting that call waits for the revived child to finish and returns its completed output and new `runId`; top-level `{ action: "resume" }` remains detached. Pass explicit follow-up task text. Assign each returned child result back to the loop variable because every resume can return a new retained `runId`; always resume the latest returned id. `resume` and `agent` are mutually exclusive, the revived child keeps its stored agent/model/tool contract, and `gate` is rejected on retained resume items.
+Completed workflow children from this parent session stay addressable as retained children. `subagent_status({ view: "children" })` lists up to the last 10 with run ids and reports each row as `resumable` or `not resumable` with a reason. This workflow-only roster is not an exhaustive list of direct native children. Resume only rows reported `resumable`. When the exact run id of an intended direct child is known, inspect it with `subagent_status({ id: "<run-id>" })`; if status identifies the candidate, attempt `subagent_resume({ id: "<run-id>", message: "..." })`. Resume performs the authoritative eligibility check and may reject the attempt. For a retained-child challenge, use `resume` instead of `steer` when the child is complete. Launch a same-role fallback challenge, labeled as fallback, only when no known candidate exists or resume rejects eligibility. A later workflow continues a resumable child with `runs.run(key, { resume: "<run-id>", task: "follow-up" })`. Inside a workflow script, awaiting that call waits for the revived child to finish and returns its completed output and new `runId`; top-level `subagent_resume` remains detached. Pass explicit follow-up task text. Assign each returned child result back to the loop variable because every resume can return a new retained `runId`; always resume the latest returned id. `resume` and `agent` are mutually exclusive, the revived child keeps its stored agent/model/tool contract, and `gate` is rejected on retained resume items.
 
 Each workflow key identifies one result lane: use a new stable workflow key for every distinct retained resume pass; same-key calls are reused only when launch parameters are identical, and incompatible parameters are rejected.
 
@@ -151,24 +151,24 @@ Do not end your turn immediately after launching an async child if you promised 
 In an ordinary interactive chat, normally return control after launching or
 triaging useful async work and let Pi wake the session on completion; ordinary
 async subagents already have native completion notifications, so do not call
-`bg_wait()` merely to wait. A run-to-completion user request is not by itself a
+`subagent_wait({})` merely to wait. A run-to-completion user request is not by itself a
 reason to use foreground children. Override the normal yield-and-wake flow
 only when this exact turn cannot safely end without the result of provider,
 detached, or other background work without a native notification, such as a
 headless provider flow or a skill contract that must produce a same-turn
-artifact. Use `bg_wait()`, not `async:false`, for that current-turn dependency.
+artifact. Use `subagent_wait({})`, not `async:false`, for that current-turn dependency.
 Never substitute sleep or status-polling loops.
 
-`bg_wait()` returns when the next initially active async run or registered
+`subagent_wait({})` returns when the next initially active async run or registered
 provider item finishes or a subagent needs attention. Use it for background,
 provider, or detached work without native completion delivery; ordinary async
-subagent runs notify the parent automatically. Use `bg_wait({ all: true })` for
-all work active at call time, `bg_wait({ id: "..." })` for one async or
-remembered detached foreground run, and `bg_wait({ timeoutMs })` to cap the
-block; active work keeps running if it elapses. `bg_wait({ stopOnAttention:
+subagent runs notify the parent automatically. Use `subagent_wait({ all: true })` for
+all work active at call time, `subagent_wait({ id: "..." })` for one async or
+remembered detached foreground run, and `subagent_wait({ timeoutMs })` to cap the
+block; active work keeps running if it elapses. `subagent_wait({ stopOnAttention:
 false })` keeps a blocking wait through idle or long-thinking attention, but
 supervisor/contact requests still stop it. In a long-lived interactive parent
-session, use `bg_wait({ id: "...", nonBlocking: true })` only for a known
+session, use `subagent_wait({ id: "...", nonBlocking: true })` only for a known
 detached or otherwise non-notifying run to resolve the prefix to one exact run,
 persist an armed subscription, return immediately, and wake later on
 completion, failure, attention, reconciliation failure, or timeout. Ordinary
@@ -181,7 +181,7 @@ detached. Headless sessions also auto-drain exact current-session work at
 
 Providers are discovered through the `pi-subagents/background-work` registry and
 must expose a stable item id and owning session id. Load a provider through the
-child’s `extensions` or `subagentOnlyExtensions` and allow `bg_wait` in its
+child’s `extensions` or `subagentOnlyExtensions` and allow `subagent_wait` in its
 tools. For
 non-interactive fleets, launch N workers, wait for the next completion, react,
 and replace as needed; use `all: true` only when intentionally draining the
@@ -190,7 +190,7 @@ immediately, but headless `agent_end` auto-drain still surfaces provider,
 reconciliation, or timeout failures.
 
 ```js
-subagent({ async: true, options: { script: 'return runs.run("main", { agent: "worker", task: "Run the full test suite" });' } })
+subagent_workflow({ async: true, script: 'return runs.run("main", { agent: "worker", task: "Run the full test suite" });' })
 ```
 
 File-only output mode works for workflow script child launches. Use relative child output paths for scratch reports so the runtime stores them under the run artifact directory and age-based cleanup can remove them. Use absolute paths only for user-approved durable destinations, such as session memory, a docs folder outside the repo, or a known handoff path. For cross-codebase waves, include the repo slug or lane key in each output path so reports from different repositories cannot collide.
@@ -201,19 +201,19 @@ For review fanout where the parent continues a local audit:
 
 ```js
 const script = 'return runs.run("correctness", { agent: "reviewer", task: "Review the current diff for correctness issues. Do not edit files." });';
-const run = subagent({ async: true, options: { script, context: "fresh" } })
+const run = subagent_workflow({ async: true, script, options: { context: "fresh" } })
 // Continue local inspection, then later call status with the returned id.
 ```
 
 While children run, the persistent FleetView and the collapsed foreground tool-result card show live per-child detail: resolved model and thinking level, `[fresh]`/`[fork]` context, tool/token/elapsed counters, and current activity. The collapsed running card also prints the configured expand-key hint ("Press … for live detail"); expanding it shows nested children, recent tools, and recent output. Model badges appear once the child's model resolves at first attempt start. `/subagents-fleet` opens the live fleet inspector, which also has per-child controls (`s` steer, `D` stop with confirmation). When optional Herdr 0.7.5+ is available, `H` opens a raw inspector dashboard for the selected active async child; this mirrors artifacts rather than attaching to the headless child. When optional Orca progress tabs are enabled, Pi creates one passive Orca observer tab for the top-level subagent call. Parallel and chain children share that tab and write child section headers into the mirrored log instead of opening one tab per child. Pi remains authoritative for lifecycle, status, control, artifacts, and results; the Orca tab is display-only. Pi also writes passive display metadata under `.pi/subagents/views/orca/` when possible, so other surfaces can discover the observer without treating it as an owned child run. Use visual panes for confusing or long-running active async work when the human wants a dedicated surface or FleetView is insufficient, not for routine headless runs.
 
-Inspect async runs with `subagent({ action: "status", id: "..." })` or `subagent({ action: "status" })` for active runs. Use `subagent({ action: "status", options: { view: "fleet" } })` when supervising several active foreground/background runs and `subagent({ action: "status", id: "...", options: { view: "transcript", index: 0 } })` when you need the latest child output without digging through artifacts. If a delegated fanout child launches nested runs, the parent status view shows them as a tree and you can target a nested run directly with its nested id.
+Inspect async runs with `subagent_status({ id: "..." })` or `subagent_status({})` for active runs. Use `subagent_status({ view: "fleet" })` when supervising several active foreground/background runs and `subagent_status({ id: "...", view: "transcript", index: 0 })` when you need the latest child output without digging through artifacts. If a delegated fanout child launches nested runs, the parent status view shows them as a tree and you can target a nested run directly with its nested id.
 
 Stop a current-session top-level async run with `stop` (or `/subagents-stop`). Stopped runs finish as `stopped`/cancelled and are not resumable. For an active foreground single-subagent run, `/subagents-detach [run-id]` leaves the child running without terminating it and returns the eventual result through status/wait.
 
 ```typescript
-subagent({ action: "stop", id: "run-id" })
-subagent({ action: "stop", id: "run-id", options: { childId: "child-id" } })
+subagent_stop({ ids: ["run-id"] })
+subagent_stop({ ids: ["run-id"], childId: "child-id" })
 ```
 
 Use `childId` only for active async/workflow runs whose status snapshot shows a
@@ -225,10 +225,10 @@ delivery.
 Use `steer` for top-level live async guidance and `resume` after a delegated run pauses or finishes. Routed nested runs retain their existing non-destructive live follow-up path:
 
 ```typescript
-subagent({ action: "steer", id: "run-id", message: "Focus on the failing test." })
-subagent({ action: "resume", id: "run-id", message: "Follow up on this point." })
-subagent({ action: "resume", id: "run-id", message: "Continue reviewer 2.", options: { index: 1 } })
-subagent({ action: "resume", id: "nested-run-id", message: "Continue this nested reviewer." })
+subagent_steer({ id: "run-id", message: "Focus on the failing test." })
+subagent_resume({ id: "run-id", message: "Follow up on this point." })
+subagent_resume({ id: "run-id", message: "Continue reviewer 2.", index: 1 })
+subagent_resume({ id: "nested-run-id", message: "Continue this nested reviewer." })
 ```
 
 Resume behavior:
@@ -246,9 +246,7 @@ Resume behavior:
 
 Use diagnostics when setup or child startup looks wrong:
 
-```typescript
-subagent({ action: "doctor" })
-```
+`/subagents-doctor`
 
 ### Failed lane recovery and execution-mode changes
 
@@ -277,22 +275,22 @@ Schedules are durable project records under `.pi/subagents/schedules/`. They are
 
 ```typescript
 // One-shot reviewer; script is the JavaScript source string.
-subagent({ action: "schedule.create", id: "evening-review", options: { script, name: "Evening review", at: "+30m" } })
+subagent_schedule({ op: "create", id: "evening-review", script, name: "Evening review", at: "+30m" })
 
 // Fixed recurring workflow from a script file
-subagent({ action: "schedule.create", id: "backlog", workflow: "./.pi/workflows/backlog.js", options: { every: "6h", catchUp: "latest" } })
+subagent_schedule({ op: "create", id: "backlog", file: "./.pi/workflows/backlog.js", every: "6h", catchUp: "latest" })
 
-subagent({ action: "schedule.list" })
-subagent({ action: "schedule.show", id: "backlog" })
-subagent({ action: "schedule.history", id: "backlog" })
-subagent({ action: "schedule.pause", id: "backlog" })
-subagent({ action: "schedule.resume", id: "backlog" })
-subagent({ action: "schedule.run", id: "backlog" })
-subagent({ action: "schedule.run-due" })
-subagent({ action: "schedule.delete", id: "backlog" })
+subagent_schedule({ op: "list" })
+subagent_schedule({ op: "show", id: "backlog" })
+subagent_schedule({ op: "history", id: "backlog" })
+subagent_schedule({ op: "pause", id: "backlog" })
+subagent_schedule({ op: "resume", id: "backlog" })
+subagent_schedule({ op: "run", id: "backlog" })
+subagent_schedule({ op: "run-due" })
+subagent_schedule({ op: "delete", id: "backlog" })
 ```
 
-`schedule.create` accepts exactly one target, a workflow script (`options.script` or a script path in `workflow`; the script text is stored at creation), and exactly one trigger: `at`, a fixed `every` interval, or a calendar `every` rule. Runs launch async with fresh context and no automatic mission; `missionId` can attach an existing mission. `overlap` is `skip`; `catchUp` supports `latest` and `none`. `schedule.run-due` is the headless external-launcher seam. See the [schedule guide](../../../docs/missions.md#schedules) for trigger options. Definitions, bounded history, append-only events, and per-run receipts remain project-scoped across Pi sessions.
+`subagent_schedule` with `op: "create"` accepts exactly one target, a workflow script (`script` or a script path in `file`; the script text is stored at creation), and exactly one trigger: `at`, a fixed `every` interval, or a calendar `every` rule. Runs launch async with fresh context and no automatic mission; `missionId` can attach an existing mission. `overlap` is `skip`; `catchUp` supports `latest` and `none`. `op: "run-due"` is the headless external-launcher seam. See the [schedule guide](../../../docs/missions.md#schedules) for trigger options. Definitions, bounded history, append-only events, and per-run receipts remain project-scoped across Pi sessions.
 
 Humans can use `/subagents-doctor` for the same read-only report. It checks runtime paths, discovery counts, async support, current session context, and intercom bridge state.
 
@@ -305,17 +303,17 @@ Default behavior is intentionally conservative. When no activity has been observ
 Use soft interrupt when a child is clearly blocked or drifting and the parent needs to regain control:
 
 ```typescript
-subagent({ action: "interrupt" })
+subagent_stop({ ids: ["run-id"], interrupt: true })
 ```
 
-Pass `id` when targeting a specific controllable run, including a nested run shown in the parent status tree:
+Pass `ids` when targeting controllable runs, including a nested run shown in the parent status tree:
 
 ```typescript
-subagent({ action: "interrupt", id: "abc123" })
-subagent({ action: "interrupt", id: "nested-run-id" })
+subagent_stop({ ids: ["abc123"], interrupt: true })
+subagent_stop({ ids: ["nested-run-id"], interrupt: true })
 ```
 
-A soft interrupt cancels the current child turn and leaves the run paused. It does not mean the delegated task succeeded or failed. Bare `interrupt` does not target hidden nested descendants; use the explicit nested id. After an interrupt, decide the next explicit action: resume with clearer instructions, replace the task, ask the user, or stop the workflow.
+A soft interrupt cancels the current child turn and leaves the run paused. It does not mean the delegated task succeeded or failed. Use the explicit nested id for a nested child. After an interrupt, decide the next explicit action: resume with clearer instructions, replace the task, ask the user, or stop the workflow.
 
 Per-run control thresholds can be overridden when a task legitimately runs without observable output for longer than usual:
 
@@ -335,7 +333,7 @@ If the run already has an active intercom bridge target, needs-attention notific
 Steering is acknowledged delivery, not a send attempt or model-compliance signal:
 
 ```typescript
-subagent({ action: "steer", id: "abc123", message: "Focus on the failing test." })
+subagent_steer({ id: "abc123", message: "Focus on the failing test." })
 ```
 
 The action waits up to three seconds for the child Pi session to accept the correlated user input and returns a request id with `delivered`, `scheduled`, `pending`, `partial`, `recovered`, or `failed` plus per-child states. Indexed pending children return `scheduled` immediately. Only a top-level single-child run may automatically interrupt after a missed acknowledgment and recover after confirmed pause within a further 15 seconds. Recovery preserves the original child contract and only its remaining deadline, turn, and tool budgets. If the session is missing, a budget is exhausted, the pause cannot be confirmed, or replacement launch fails, the source remains paused when pausing succeeded and the action returns the exact failure. Chain, parallel, and nested runs never auto-interrupt; inspect their per-child outcomes and handle failures explicitly. A late acknowledgment is recorded and cannot cancel committed recovery.
@@ -347,8 +345,8 @@ Steering supports three delivery modes via the `mode` parameter (`steer` is the 
 - `mode: "auto"` — same next-safe-point delivery path as `steer`, but without the automatic pause-and-revive recovery after a missed acknowledgment.
 
 ```typescript
-subagent({ action: "steer", id: "abc123", message: "After this step, also validate the config file.", options: { mode: "follow_up" } })
-subagent({ action: "steer", id: "abc123", message: "Switch to the failing test now.", options: { mode: "auto" } })
+subagent_steer({ id: "abc123", message: "After this step, also validate the config file.", mode: "follow_up" })
+subagent_steer({ id: "abc123", message: "Switch to the failing test now.", mode: "auto" })
 ```
 
 For async runs, `delivered` records that the child consumed the correlated user input; foreground `delivered` records in-process transport acceptance. Neither is proof of model compliance. A live foreground follow-up acknowledgment reports `queued`, meaning Pi accepted it into its follow-up queue, not that it was delivered. The foreground transport does not provide a later correlated queued-to-delivered receipt.
@@ -384,10 +382,10 @@ GPT 5.5 main session, or the reverse). Recommendation and configuration:
 ```
 
 ```typescript
-subagent({ action: "watchdog.status" })
-subagent({ action: "watchdog.recommend-model" })
-subagent({ action: "watchdog.configure", model: "recommended", options: { scope: "session" } })
-subagent({ action: "watchdog.check" })
+subagent_watchdog({ op: "status" })
+subagent_watchdog({ op: "recommend-model" })
+subagent_watchdog({ op: "configure", model: "recommended", scope: "session" })
+subagent_watchdog({ op: "check" })
 ```
 
 `session` scope is temporary. Persistent `user`/`project` scopes write settings only
@@ -403,9 +401,9 @@ Missions are the durable orchestration layer. Use this noun map:
 - **Run** — one actual subagent execution.
 - **Receipt** — proof or a link for an external outcome, such as a PR, CI check, deployment, or release.
 
-Ordinary launches with a task create a mission by default, so substantial delegated work has a persisted objective, status, run links, decisions, artifacts, and delivery receipts that survive compaction or a new parent chat. Automatic persistence failures leave the run intact and set `details.missionWarning`; explicit `missionId` or `mission` remains strict before launch. Human receipts end with a mission id/status line, while structured JSON text remains untouched and `details.missionId` is authoritative. Pass `missionId` to attach an existing mission, use `mission: { title, objective?, goal?, budget?, labels? }` to control the auto-created record, pass `mission: false` for intentionally ephemeral work, or set `missions.enabled: false` to opt out globally. `objective` is the intent string; `goal: true` requires `budget.tokens` and turns the open mission into a continuation driver that sends one needs-attention notice after idle parent turns until the budget is exhausted, the goal is paused with `mission.update` `{ goal: { paused: true } }`, or the mission closes.
+Ordinary launches with a task create a mission by default, so substantial delegated work has a persisted objective, status, run links, decisions, artifacts, and delivery receipts that survive compaction or a new parent chat. Automatic persistence failures leave the run intact and set `details.missionWarning`; explicit `missionId` or `mission` remains strict before launch. Human receipts end with a mission id/status line, while structured JSON text remains untouched and `details.missionId` is authoritative. Pass `missionId` to attach an existing mission, use `mission: { title, objective?, goal?, budget?, labels? }` to control the auto-created record, pass `mission: false` for intentionally ephemeral work, or set `missions.enabled: false` to opt out globally. `objective` is the intent string; `goal: true` requires `budget.tokens` and turns the open mission into a continuation driver that sends one needs-attention notice after idle parent turns until the budget is exhausted, the goal is paused with `op: "update"` `{ goal: { paused: true } }`, or the mission closes.
 
-Use `mission.update` while work runs to record decisions, artifacts, labels, summaries, or delivery receipts. A receipt records a pull request, CI, deployment, or release link with a concise status; it does not authorize or automate merge, CI polling, or deployment. Record open product, architecture, or safety decisions there and escalate them upward; do not let a child decide silently. Use `mission.attach-run` only for runs launched outside the normal mission-backed path, and use `mission.close` with a terminal status and concise summary when the mission is done.
+Use `subagent_mission` (its `op` selects the operation) with `op: "update"` while work runs to record decisions, artifacts, labels, summaries, or delivery receipts. A receipt records a pull request, CI, deployment, or release link with a concise status; it does not authorize or automate merge, CI polling, or deployment. Record open product, architecture, or safety decisions there and escalate them upward; do not let a child decide silently. Use `op: "attach-run"` only for runs launched outside the normal mission-backed path, and use `op: "close"` with a terminal status and concise summary when the mission is done.
 
 ### Mission use policy
 
@@ -413,11 +411,11 @@ Use `mission.update` while work runs to record decisions, artifacts, labels, sum
 - **Use `mission: false` for noise.** Use it for trivial one-shot lookups, scouts, disposable probes, and quick validation where a recovery record is noise. It removes the mission and the `state` global for the whole workflow, so do not use it for monitors or multi-workflow loops that coordinate through `state`. Scheduled runs already launch without automatic missions.
 - **Use `missionId` for follow-up work.** Attach later work to an existing objective with `missionId`; attachment re-marks the mission active. `missionId` and `mission` are mutually exclusive. Explicit attachment fails before launch if the mission is missing, while automatic missions degrade to `details.missionWarning` without blocking the run.
 - **Keep `state` small.** Mission `state` is JSON coordination across workflows on the same mission. Keys use the same format as run keys, values must be JSON, and the whole state file is capped at 256 KiB. Each `set` merges one key under a file lock. Put large content in artifact files and store paths in state. In goal missions, write `state.set("nextReadyAction", "...")` so the next idle-turn notice names the exact ready step.
-- **Use artifacts and receipts as evidence.** Mission-backed launches already record run artifacts such as async `status.json`, `events.jsonl`, child output paths, and handoff manifests. Add `mission.update` artifacts only for extra durable outputs such as `patch`, `review`, or `note` files. Add receipts for external outcomes: `pull_request`, `ci`, `deployment`, or `release`; each receipt needs an absolute URL. Receipts are evidence, not authority to merge, deploy, or release.
-- **Resolve decisions explicitly.** `mission.update` `decisions` can only add open decisions; `mission.update` itself cannot resolve one — use the `mission.resolve-decision` action (decision `id` plus a non-empty `summary`) to settle and close it. In a goal mission, an unresolved decision becomes the fallback next ready action in each notice. Use decisions sparingly there; record them for escalation and audit, steer goal continuation through `state.nextReadyAction`, and close the mission when the question is settled.
-- **Close missions when done.** `mission.close` takes `missionStatus` `completed`, `failed`, or `cancelled` plus a concise `summary`, and ends any goal loop. Goal notices go only to the owning session and stop silently at `budget-exhausted` without closing or claiming success, so close explicitly. Terminal missions are pruned beyond configured retention, so store durable outputs as artifacts, receipts, and summary before closing.
+- **Use artifacts and receipts as evidence.** Mission-backed launches already record run artifacts such as async `status.json`, `events.jsonl`, child output paths, and handoff manifests. Add `op: "update"` artifacts only for extra durable outputs such as `patch`, `review`, or `note` files. Add receipts for external outcomes: `pull_request`, `ci`, `deployment`, or `release`; each receipt needs an absolute URL. Receipts are evidence, not authority to merge, deploy, or release.
+- **Resolve decisions explicitly.** `op: "update"` `decisions` can only add open decisions; `op: "update"` itself cannot resolve one — use `op: "resolve-decision"` (decision `id` plus a non-empty `summary`) to settle and close it. In a goal mission, an unresolved decision becomes the fallback next ready action in each notice. Use decisions sparingly there; record them for escalation and audit, steer goal continuation through `state.nextReadyAction`, and close the mission when the question is settled.
+- **Close missions when done.** `op: "close"` takes `missionStatus` `completed`, `failed`, or `cancelled` plus a concise `summary`, and ends any goal loop. Goal notices go only to the owning session and stop silently at `budget-exhausted` without closing or claiming success, so close explicitly. Terminal missions are pruned beyond configured retention, so store durable outputs as artifacts, receipts, and summary before closing.
 
-After compaction, restart, or confusing history, recover from durable state first: `mission.list` in the project, `mission.list` with `missionScope: "global"` for the user-local cross-project pointer index, then `mission.show` for the relevant mission. `mission.show` refreshes linked async status when available and returns warnings instead of hiding the mission if a linked status file is temporarily unreadable. Use the linked run ids with normal `status`, `steer`, `resume`, or `stop` actions. Project mission JSON remains authoritative over chat history.
+After compaction, restart, or confusing history, recover from durable state first: `op: "list"` in the project, `op: "list"` with `missionScope: "global"` for the user-local cross-project pointer index, then `op: "show"` for the relevant mission. `op: "show"` refreshes linked async status when available and returns warnings instead of hiding the mission if a linked status file is temporarily unreadable. Use the linked run ids with normal `status`, `steer`, `resume`, or `stop` actions. Project mission JSON remains authoritative over chat history.
 
 Routing rule:
 
@@ -429,15 +427,15 @@ Routing rule:
 Project panes run a separate Pi session from the target directory. Subagents launched inside that pane use that project's config, agents, skills, files, git state, and mission records. The pane binding lives under `<projectRoot>/.pi/subagents/project-panes/herdr.json`. When Pi runs inside Herdr, the owning pane reports compact active-work status and title suffixes, and the parent inline status counts opened project panes. Use Herdr itself or `project.status` / `project.close` for pane-level follow-up. For ordinary headless delegation to another repo, prefer explicit `cwd` first; reserve project panes for visible or persistent project ownership.
 
 ```typescript
-subagent({ action: "mission.create", options: { mission: { title: "Ship auth refresh", objective: "Implement and validate refresh handling" } } })
-subagent({ options: { script, missionId: "<mission-id>" } })
-subagent({ options: { script, mission: false } })
-subagent({ action: "mission.list", options: { missionScope: "global" } })
-subagent({ action: "mission.resolve-decision", id: "<decision-id>", options: { missionId: "<mission-id>", summary: "Settled: ship the v2 API; no schema freeze needed." } })
-subagent({ action: "project.open", cwd: "/path/to/other-repo", message: "Own this mission for the project and report back with receipts." })
-subagent({ action: "project.status", cwd: "/path/to/other-repo" })
-subagent({ action: "project.close", cwd: "/path/to/other-repo" })
-subagent({ action: "mission.close", options: { missionId: "<mission-id>", missionStatus: "completed", summary: "Auth refresh shipped and tests pass." } })
+subagent_mission({ op: "create", mission: { title: "Ship auth refresh", objective: "Implement and validate refresh handling" } })
+subagent_workflow({ script, options: { missionId: "<mission-id>" } })
+subagent_workflow({ script, options: { mission: false } })
+subagent_mission({ op: "list", missionScope: "global" })
+subagent_mission({ op: "resolve-decision", id: "<decision-id>", missionId: "<mission-id>", summary: "Settled: ship the v2 API; no schema freeze needed." })
+subagent_project({ op: "open", cwd: "/path/to/other-repo", message: "Own this mission for the project and report back with receipts." })
+subagent_project({ op: "status", cwd: "/path/to/other-repo" })
+subagent_project({ op: "close", cwd: "/path/to/other-repo" })
+subagent_mission({ op: "close", missionId: "<mission-id>", missionStatus: "completed", summary: "Auth refresh shipped and tests pass." })
 ```
 
 ## Worktree Isolation
@@ -460,7 +458,7 @@ requires a clean git state and is mainly for intentionally parallel write
 workflows. On completion, use each child's handoff path from its
 `artifactPaths` instead of scraping combined text. Each manifest records child status and output references, full
 patch paths and stats, and whether each temporary worktree and branch was
-removed. The manifest is journaled immediately after managed worktree setup, before children run, so abrupt exits retain owned paths and branches for recovery. Dirty or divergent work without a successfully captured patch is preserved with a partial-cleanup warning. Permanently discard recorded preserved work with `subagent({ action: "worktree.discard", options: { handoffPath: "<child handoff path>" } })`; authority defaults to interactive confirmation and refuses headlessly, and partial results print manual Git recovery commands. If you want one writer thread and several advisory agents, prefer a
+removed. The manifest is journaled immediately after managed worktree setup, before children run, so abrupt exits retain owned paths and branches for recovery. Dirty or divergent work without a successfully captured patch is preserved with a partial-cleanup warning. Permanently discard recorded preserved work with `subagent_worktree({ op: "discard", handoffPath: "<child handoff path>" })`; authority defaults to interactive confirmation and refuses headlessly, and partial results print manual Git recovery commands. If you want one writer thread and several advisory agents, prefer a
 single-writer pattern instead.
 
 Git worktrees start from tracked files, so ignored or untracked build state
@@ -514,7 +512,7 @@ Do not use `oracle` or Sol-high models to satisfy routine fresh-review gates, or
 
 ## Subagent + Intercom Coordination
 
-`pi-subagents` includes native supervisor coordination. Child agents can use `contact_supervisor` to ask the exact parent session that spawned them; messages are scoped by parent session id and should not appear in other Pi sessions. Parents inspect or reply with `subagent_supervisor`. This path does not require `pi-intercom`.
+`pi-subagents` includes native supervisor coordination. Child agents can use `contact_supervisor` to ask the exact parent session that spawned them; messages are scoped by parent session id and should not appear in other Pi sessions. Parents inspect pending requests with `subagent_status` and answer with `subagent_reply`. This path does not require `pi-intercom`.
 
 This is separate from optional external completion delivery. Set `intercomBridge.resultDelivery: true` only when an external listener consumes and acknowledges `subagent:result-intercom` grouped results. It does not deliver results by itself, and it does not change native supervisor asks or progress updates.
 
@@ -554,17 +552,17 @@ contact_supervisor({
 The parent replies with the native supervisor tool:
 
 ```typescript
-subagent_supervisor({ action: "reply", message: "Optimize for readability." })
+subagent_reply({ replyTo: "<request-id>", message: "Optimize for readability." })
 ```
 
 Or inspects unresolved asks first:
 
 ```typescript
-subagent_supervisor({ action: "pending" })
+subagent_status({})
 ```
 
-Native supervisor coordination does not expose generic `intercom` as a fallback. Use `subagent_supervisor` for parent replies.
+Native supervisor coordination does not expose generic `intercom` as a fallback. Use `subagent_reply` for parent replies.
 
-`subagent`, `subagents_enable`, `subagent_supervisor`, `contact_supervisor`, and `structured_output` are model-only: call them as ordinary model tool calls. Codemode scripts cannot reach them through `tools.*`, `ALL_TOOLS`, or `searchTools`.
+`subagent_wait`, `contact_supervisor`, and `structured_output` are model-only. Direct tools such as `subagent` can also be used by codemode scripts subject to their normal launch and authority constraints.
 
-If intercom messages do not show up, run `subagent({ action: "doctor" })` or `/subagents-doctor`.
+If intercom messages do not show up, run `/subagents-doctor`.

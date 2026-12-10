@@ -12,7 +12,7 @@
 
 https://github.com/user-attachments/assets/859acad5-2fc0-4d10-b915-77c184de5c12
 
-The tool descriptions and skill are gone, replaced by one self-teaching subagent tool: its first call returns a guide, and each feature's first use comes back with a tip. It takes about 5x less context than 0.90 once your agent delegates, with every feature kept. In an interactive session, background runs without a `timeoutMs` no longer stop at 30 minutes; your agent gets a check-in instead. If your instructions load the `pi-subagents` skill, use `subagent({action:"guide"})` instead. See the [changelog](CHANGELOG.md) for everything else.
+Your agent gets nine small tools in place of 0.90's one large tool and its skill. `subagent` starts children, and `subagent_agents`, `subagent_status`, `subagent_steer`, `subagent_resume`, `subagent_stop`, `subagent_wait`, `subagent_reply` and `subagent_workflow` manage them. Every field is declared, so the tools work the same on every model. Schedules, missions, agent files and the other rarely used features are tools that Pi's tool search loads only when your agent needs them. Once your agent delegates, it uses less than a third of the context 0.90 did (about 2,300 tokens for the nine tools and `contact_supervisor`), with every feature kept. In an interactive session, background runs without a `timeoutMs` no longer stop at 30 minutes; your agent gets a check-in instead. If your AGENTS.md, prompts or permission rules name the `subagent` tool or load the `pi-subagents` skill, see the [changelog](CHANGELOG.md) for what to change, and for everything else.
 
 ## Install
 
@@ -28,7 +28,7 @@ After `npm ci`, install [pre-commit](https://pre-commit.com/#install) and run
 `pre-commit install --allow-missing-config` in your checkout (other worktrees
 without this config remain usable). The hook runs `npm run check:budgets`
 before every commit: guide section limits (including disabled-feature output)
-and cold/activated tool-description budgets. It checks staged content with
+and the serialized byte budget of the nine default tool declarations. It checks staged content with
 unstaged changes temporarily stashed; existing hooks are preserved by
 pre-commit's default migration mode. Node and npm must be on your Git hook's PATH.
 Run `npm run check:budgets` directly for the same checks without committing.
@@ -65,13 +65,46 @@ Pi is the parent session. A subagent is a focused child Pi session with its own 
 
 When you ask for a subagent, Pi starts the child, gives it the task, and brings the result back. Foreground children run as sessions inside the parent Pi process and stream in the conversation. Background children run as sessions inside a detached runner process that keeps working and can be checked later.
 
-Installing the extension does not start an automatic reviewer in the background. Every session declares one small `subagent` tool that never changes during the session, plus `contact_supervisor`. It is light on context: about 300 tokens per request before a session delegates and about 1,600 after (measured on Claude). Its first reply is the guide: the agents you have, the launch fields, and the actions; a launch made before that is held once. Later replies explain each new thing once, when it first happens. In a test with no skills or project instructions, a fresh agent asked to fix three bugs with subagents launched all three fixes in parallel on its first try, in every run ([how it was measured](docs/tool-reference.md#cold-start)). Waiting (`action: "wait"`) and answering a child's question (`action: "reply"`) are actions of the same tool. When to delegate is up to you and your project instructions; the tool only says what it does.
+Every session declares nine small tools, plus `contact_supervisor`, and they never change during the session:
 
-If you want every implementation reviewed, say so in your prompt or project instructions:
+| Tool | What it does |
+|------|--------------|
+| `subagent` | Starts one child with `agent` and `task`, or several in parallel with `tasks`. A background run wakes your agent when it finishes. |
+| `subagent_agents` | Lists the agents you can launch, or describes one. |
+| `subagent_status` | Shows runs and child questions, or one run. |
+| `subagent_steer` | Redirects a running run. |
+| `subagent_resume` | Continues a finished or paused run. |
+| `subagent_stop` | Ends runs, or pauses them for a later resume. |
+| `subagent_wait` | Waits for runs to finish, when the same turn needs the result. |
+| `subagent_reply` | Answers a child's question. |
+| `subagent_workflow` | Runs a workflow script: steps in order, in parallel, or both. |
+
+Together they take about 2,300 tokens per request (measured on Claude). In a test with no skills or project instructions, fresh agents asked to use subagents launched the right agents in all 12 sessions, and none of their calls to these tools failed ([how it was measured](docs/tool-reference.md#cold-start)). When to delegate is up to you and your project instructions; the tools only say what they do.
+
+Schedules, missions, worktree cleanup, agent files and the other rarely used features are tools of their own that are not declared up front. Your agent finds them with Pi's tool search, by what it wants to do, such as "schedule". pi-subagents adds Pi's tool search to the session for this, which adds about 267 tokens per request, and a search loads up to eight of these tools at once: about 2,800 tokens once per session on Claude, read from the prompt cache afterwards. Pi includes tool search unless it is started with `--no-extensions` or its settings remove it; then these tools are declared from the start and take about 4,100 tokens per request; see [Configuration](docs/configuration.md#the-subagent-tools).
+
+Installing the extension does not start an automatic reviewer in the background. If you want every implementation reviewed, say so in your prompt or project instructions:
 
 ```text
 When you finish implementing, run a reviewer subagent before summarizing.
 ```
+
+### Delegating by default
+
+Paste this block into your project's `AGENTS.md` to make a session hand searches and larger changes to subagents without being asked, which keeps its own context small:
+
+```markdown
+## Delegation
+- Decide whether to delegate before you read any code.
+- Broad searches (where something is handled, every caller of a function): launch a `scout`.
+- A change that touches more than three files: launch a `worker` with the goal; don't read those files first.
+- Independent parts: one subagent each, launched in parallel.
+- A quick lookup in one file or a one-line edit: do it yourself.
+- Don't redo a subagent's work to check it; read only the lines its report cites.
+- You keep the decisions and write the final answer.
+```
+
+With it, broad searches went to a `scout` in every test run, and a change across seven files went to a `worker` on Claude Opus 5.5. Claude Sonnet 5 followed it for searches but made the larger change itself, and quick lookups and one-line fixes stayed in the parent on both models. [How it was measured](docs/delegation-recipe.md)
 
 ## Builtin agents
 
@@ -109,7 +142,7 @@ The package includes `/council` and `council-mode`, plus documented model-based
 | Use a saved workflow | "Run the review chain on this branch." |
 | Browse agents | "Show me the available subagents." |
 | See running work | "Show active async runs." or "Show the subagent fleet." |
-| Check setup | "Check whether subagents are configured correctly." |
+| Check setup | Run `/subagents-doctor`. |
 
 For implementation work, the recommended loop is `clarify → scout → worker → fresh reviewers → worker`. Packaged prompt shortcuts like `/parallel-review` and `/review-loop` make these patterns repeatable — see [Workflows](https://github.com/nicobailon/pi-subagents/blob/main/docs/workflows.md).
 
@@ -129,9 +162,9 @@ For bounded orchestration, `maxSubagentSpawnsPerRun` limits cumulative logical c
 /subagents-doctor
 ```
 
-or ask: "Check whether subagents and intercom are set up correctly."
+It checks the setup of subagents and intercom.
 
-For installed-version help, use `/subagents-guide [topic]` or `subagent({ action: "guide", topic: "workflows" })`. The default topic is `overview`; available topics are `overview`, `workflows`, `agents`, `missions`, `observability`, `tool-reference`, `configuration`, `models`, `watchdog`, `extension-api`, and `council`.
+For installed-version help, use `/subagents-guide [topic]`. The default topic is `overview`; available topics are `overview`, `workflows`, `agents`, `missions`, `observability`, `tool-reference`, `configuration`, `models`, `watchdog`, `extension-api`, and `council`.
 
 ## Documentation
 
@@ -143,7 +176,7 @@ The full reference lives in `docs/`:
 | [Models](https://github.com/nicobailon/pi-subagents/blob/main/docs/models.md) | Single-model selection and launch, defaults, per-role overrides, recommended tiering, thinking levels, model scope enforcement, profiles. |
 | [Workflows](https://github.com/nicobailon/pi-subagents/blob/main/docs/workflows.md) | Orchestration patterns, prompt shortcuts, scripted workflows, worktree isolation, child-to-parent coordination, the recursion guard. |
 | [Watchdog](https://github.com/nicobailon/pi-subagents/blob/main/docs/watchdog.md) | The opt-in adversarial change reviewer, scope monitoring, LSP checks, and child tool permissions. |
-| [Tool reference](https://github.com/nicobailon/pi-subagents/blob/main/docs/tool-reference.md) | The one small `subagent` tool (one declared field, `args`, the same on every model; its first reply is the guide), every parameter, management actions, status/control actions including wait and reply, acceptance gates, external CLI runners. |
+| [Tool reference](https://github.com/nicobailon/pi-subagents/blob/main/docs/tool-reference.md) | The nine tools and their fields, the rarely used tools that tool search loads, launch options, acceptance gates, external CLI runners. |
 | [Observability](https://github.com/nicobailon/pi-subagents/blob/main/docs/observability.md) | FleetView, the fleet inspector, lifecycle artifacts, events, logs, session sharing. |
 | [Missions and schedules](https://github.com/nicobailon/pi-subagents/blob/main/docs/missions.md) | Durable mission records, delivery receipts, timed and recurring runs. |
 | [Configuration](https://github.com/nicobailon/pi-subagents/blob/main/docs/configuration.md) | Every `config.json` key and environment variable. |

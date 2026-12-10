@@ -180,11 +180,11 @@ describe("single sync execution", { skip: !available ? "pi packages not availabl
 		assert.doesNotMatch(text, /Provide exactly one mode/);
 	});
 
-	for (const { name, asyncByDefault, id, reason } of [
-		{ name: "foreground", asyncByDefault: false, id: "workflow-foreground-sibling-stop", reason: /^Workflow child stopped: \*\*a\*\*\n[\s\S]*\nError: Subagent stopped before completion\.\nStatus: workflow finished\n\nParent action: Read the saved results above/ },
-		{ name: "async", asyncByDefault: true, id: "workflow-sibling-stop", reason: /^Workflow child stopped: \*\*a\*\*\n[\s\S]*\nError: Workflow stopped before async child completed\.\nStatus: workflow finished\n\nParent action: Read the saved results above/ },
+	for (const { name, asyncByDefault, id } of [
+		{ name: "foreground", asyncByDefault: false, id: "workflow-foreground-sibling-stop" },
+		{ name: "async", asyncByDefault: true, id: "workflow-sibling-stop" },
 	]) {
-		it(`reports ${name} workflow siblings stopped by a failed script as stopped`, { skip: !createSubagentExecutor ? "executor not importable" : undefined }, async () => {
+		it(`lists ${name} workflow siblings stopped by a failed script in the workflow result, without a separate notice`, { skip: !createSubagentExecutor ? "executor not importable" : undefined }, async () => {
 			// hangUntilAbort still emits agent_settled first, which lets the 1s final-drain grace finish the sibling as failed before the stop lands.
 			// A release path that never appears keeps it mid-run, and its polling keeps a detached runner process alive, until the stop aborts it.
 			mockPi.onCall({ matchArgIncludes: "Slow sibling", waitForPath: path.join(tempDir, "never-released") });
@@ -196,9 +196,19 @@ describe("single sync execution", { skip: !available ? "pi packages not availabl
 				workflowScript: `await Promise.all([runs.run("a", { agent: "echo", task: "Slow sibling" }), runs.run("b", { agent: "echo", task: "Fails at launch" })]);`,
 			}, new AbortController().signal, undefined, makeMinimalCtx(tempDir));
 			assert.equal(launch.isError, undefined, launch.content[0]?.text ?? "workflow launch failed");
-			const notice = () => sent.find((message) => message.customType === "subagent-incremental-child-notify" && message.content?.includes("**a**"));
-			for (let attempt = 0; attempt < 250 && !notice(); attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
-			assert.match(notice()?.content ?? "", reason);
+			const resultPath = path.join(DIRS.results, `${launch.details.asyncId}.json`);
+			const eventsPath = path.join(launch.details.asyncDir!, "events.jsonl");
+			const aSettled = () => fs.existsSync(eventsPath) && fs.readFileSync(eventsPath, "utf-8").includes(`"type":"subagent.workflow.child_settled","childKey":"a"`);
+			for (let attempt = 0; attempt < 250 && !(fs.existsSync(resultPath) && aSettled()); attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
+			assert.ok(aSettled(), "the stopped sibling should settle");
+			const persisted = JSON.parse(fs.readFileSync(resultPath, "utf-8")) as { results?: Array<{ workflowKey?: string; runId?: string; stopped?: boolean; success?: boolean }>; workflowChildren?: { children?: Array<{ childId?: string; state?: string; runId?: string }> } };
+			const sibling = persisted.results?.find((child) => child.workflowKey === "a");
+			assert.equal(sibling?.stopped, true, "the workflow result should list the stopped sibling");
+			assert.equal(sibling?.success, false);
+			assert.ok(sibling?.runId, "the stopped sibling should keep its run id");
+			const row = persisted.workflowChildren?.children?.find((child) => child.childId === "a");
+			assert.deepEqual({ state: row?.state, runId: row?.runId }, { state: "stopped", runId: sibling.runId });
+			assert.equal(sent.some((message) => message.customType === "subagent-incremental-child-notify" && message.content?.includes("**a**")), false);
 		});
 	}
 
@@ -1017,9 +1027,9 @@ Answer only from the supplied synthetic text.
 		const text = result.content.map((part) => part.type === "text" ? part.text : "").join("\n");
 		assert.equal(result.details.results[0]?.detachedReason, "user request");
 		assert.match(text, /Detached at user request/);
-		assert.match(text, /subagent\(\{ action: "wait", id: "[^"]+", nonBlocking: true \}\)/);
+		assert.match(text, /subagent_wait\(\{id:"[^"]+", nonBlocking:true\}\)/);
 		assert.doesNotMatch(text, /intercom coordination|supervisor request|Wait with subagent/);
-		assert.doesNotMatch(text, /subagent\(\{ action: "wait", id: "[^"]+" \}\)/);
+		assert.doesNotMatch(text, /subagent_wait\(\{id:"[^"]+"\}\)/);
 
 		let terminalChild = state.foregroundRuns?.get(control.runId)?.children[0];
 		for (let attempt = 0; attempt < 250 && terminalChild?.status !== "completed"; attempt++) {
@@ -1861,6 +1871,11 @@ Answer only from the supplied synthetic text.
 		assert.match(missing.content[0]?.text ?? "", /Failed to read workflow script.*missing\.js/);
 		assert.doesNotMatch(missing.content[0]?.text ?? "", /validation failed|valid JavaScript/);
 
+		const scheduleMissing = await executor.executePublic("missing-schedule-file", { action: "schedule.create", every: "6h", workflow: "./missing.js" }, new AbortController().signal, undefined, makeMinimalCtx(tempDir));
+		assert.equal(scheduleMissing.isError, true);
+		assert.match(scheduleMissing.content[0]?.text ?? "", /Failed to read workflow script.*missing\.js.* subagent_schedule takes a script file path as file\. To schedule script text, pass it as subagent_schedule\(\{op:"create", script\}\)/s);
+		assert.doesNotMatch(scheduleMissing.content[0]?.text ?? "", /subagent_workflow/);
+
 		const empty = await executor.executePublic("empty-file", { action: "validate", workflow: "./empty.js" }, new AbortController().signal, undefined, makeMinimalCtx(tempDir));
 		assert.equal(empty.isError, true);
 		assert.match(empty.content[0]?.text ?? "", /Workflow script file .*empty\.js.* is empty/);
@@ -1868,13 +1883,13 @@ Answer only from the supplied synthetic text.
 		// Seen live: a model put the script itself in the workflow string.
 		const scriptText = await executor.executePublic("script-text", { workflow: "return 1", async: false }, new AbortController().signal, undefined, makeMinimalCtx(tempDir));
 		assert.equal(scriptText.isError, true);
-		assert.match(scriptText.content[0]?.text ?? "", /options\.script.*omit workflow/);
-		assert.match(missing.content[0]?.text ?? "", /pass the source in options\.script/);
+		assert.match(scriptText.content[0]?.text ?? "", /write it in one ```js workflow block in the same reply and call subagent_workflow\(\{\}\)/);
+		assert.match(missing.content[0]?.text ?? "", /pass it as subagent_workflow\(\{script\}\)/);
 
 		const multiLine = `const r = await runs.run("scan", { agent: "echo", task: "Read /Users/someone/repo/src/index.ts" });\nreturn r.output;`;
 		const multiLineText = await executor.executePublic("multi-line-script-text", { workflow: multiLine, async: false }, new AbortController().signal, undefined, makeMinimalCtx(tempDir));
 		assert.equal(multiLineText.isError, true);
-		assert.match(multiLineText.content[0]?.text ?? "", /line breaks, so it is script text, not a file path.*pass the source in options\.script/);
+		assert.match(multiLineText.content[0]?.text ?? "", /line breaks, so it is script text, not a file path.*pass it as subagent_workflow\(\{script\}\)/);
 		assert.doesNotMatch(multiLineText.content[0]?.text ?? "", /Failed to read workflow script|ENOENT|ENAMETOOLONG/);
 
 		const resourceCtx = makeMinimalCtx(tempDir);

@@ -1,16 +1,15 @@
 # Retained-evidence review report correction
 
-Use the parent-only `report.correct` management action when a local native read-only
+Use the parent-only `subagent_report_correct` tool when a local native read-only
 reviewer inspected the subject but ended with a rejected structured submission or
 an accepted `status: "blocked"` report whose explanation needs reconsideration.
 This is a bounded report operation, not a general retry or terminal-run resume.
 
 ```ts
-subagent({
-  action: "report.correct",
+subagent_report_correct({
   id: "<exact terminal reviewer run id>",
   message: "Reassess the suspected report-format explanation using retained inspection evidence. Preserve any real gaps.",
-  options: { index: 0, timeoutMs: 120000 },
+  index: 0, timeoutMs: 120000,
 });
 ```
 
@@ -22,7 +21,7 @@ ownership and original parent identity are not transferred or rewritten.
 The source session's normal revival lease excludes concurrent correction/resume.
 Ordinary `resume` and live-run controls retain their session-ownership rules:
 a status message saying resume is unavailable does not establish that
-`report.correct` is unavailable. Attempt correction itself to check eligibility.
+`subagent_report_correct` is unavailable. Attempt correction itself to check eligibility.
 No launch, model, output, schema, worktree or agent override is accepted. The
 operation waits for one report turn, bounded by the requested timeout (maximum
 five minutes) and cancellation. It never retries automatically.

@@ -31,7 +31,12 @@ export function parseHerdrCreated(value: unknown, type: "workspace_created" | "t
 export function parseHerdrAgent(value: unknown, type: "agent_started" | "agent_info" | "agent_prompted") { return tagged(value, type, "agent"); }
 export function parseHerdrSessionSnapshot(value: unknown): Record<string, unknown> { return tagged(value, "session_snapshot", "snapshot"); }
 export function ownsHerdrPane(agent: Record<string, unknown>, terminalId: string, paneId: string): boolean { return agent.terminal_id === terminalId && agent.pane_id === paneId; }
-function snapshotAgents(snapshot: Record<string, unknown>): Array<{ terminal_id?: string; pane_id?: string; agent_status?: string }> { return list(snapshot, "agents").filter((agent): agent is Record<string, unknown> => Boolean(agent && typeof agent === "object")).map((agent) => ({ terminal_id: typeof agent.terminal_id === "string" ? agent.terminal_id : undefined, pane_id: typeof agent.pane_id === "string" ? agent.pane_id : undefined, agent_status: typeof agent.agent_status === "string" ? agent.agent_status : undefined })); }
+function snapshotAgents(snapshot: Record<string, unknown>): HerdrPaneCandidate["agents"] {
+	if (!Array.isArray(snapshot?.agents) || !snapshot.agents.every((agent) => typeof agent?.terminal_id === "string" && agent.terminal_id && typeof agent.pane_id === "string" && agent.pane_id)) {
+		throw new Error("Herdr session snapshot lacks a complete agent inventory.");
+	}
+	return snapshot.agents;
+}
 
 export const HERDR_MAX_OWNED_PANES = 20;
 
@@ -105,7 +110,12 @@ export const herdrPaneHost = {
 	},
 	subscribe(connection, paneId, listener, onDisconnect) { return connection.client.subscribe(herdrStatusSubscriptions(paneId), listener, onDisconnect); },
 	paneEvent(event, fallback) { const data = event && typeof event === "object" ? (event as { data?: Record<string, unknown> }).data : undefined; return data ? { terminalId: data.terminal_id, paneId: data.pane_id, state: herdrRunState(data.agent_status, fallback) } : undefined; },
-	async panes(connection) { return { endpoint: connection.endpoint, agents: snapshotAgents(parseHerdrSessionSnapshot(await connection.client.call<Record<string, unknown>>("session.snapshot"))) }; },
+	async panes(connection) {
+		const snapshot = parseHerdrSessionSnapshot(await connection.client.call("session.snapshot"));
+		const paneIds = Array.isArray(snapshot.panes) && snapshot.panes.every((pane) => typeof pane?.pane_id === "string" && pane.pane_id)
+			? snapshot.panes.map((pane) => pane.pane_id as string) : undefined;
+		return { endpoint: connection.endpoint, agents: snapshotAgents(snapshot), paneIds };
+	},
 	reconcile: reconcileHerdrPlacedRun,
 	closeOwnedPane: closeOwnedHerdrPane,
 } satisfies PlacementPaneHost<HerdrForwardedConnection, HerdrPaneCandidate>;

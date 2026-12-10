@@ -333,6 +333,15 @@ describe("a forked child session", () => {
 		assert.equal(result!.content[0]!.text, "Supervisor progress update queued.");
 	});
 
+	it("declares exactly its parent's tools when both have the subagent tools, so a fanout fork reuses the parent's prompt cache", async () => {
+		const { forkFile, parentTools, parentDeclarations } = await forkOfParent("fanout", { tools: ["read", "bash", "ls", "subagent"] });
+
+		const requests = await run({ sessionFile: forkFile, tools: ["read", "subagent"], replies: [fauxAssistantMessage("done")], forkCacheKey: "pi-fork:test" });
+
+		assert.deepEqual(parentTools.filter((name) => name.startsWith("subagent")), ["subagent", "subagent_agents", "subagent_status", "subagent_steer", "subagent_resume", "subagent_stop", "subagent_wait", "subagent_reply", "subagent_workflow"]);
+		for (const request of requests) assert.equal(request.declarations, parentDeclarations, "the same tools, order and definitions as the parent");
+	});
+
 	it("keeps its working contact_supervisor in a background runner that loads this package as an ambient extension", async () => {
 		const extensions = path.join(process.env.PI_CODING_AGENT_DIR!, "extensions");
 		fs.mkdirSync(extensions, { recursive: true });
@@ -445,12 +454,19 @@ describe("a child's context handler", () => {
 		assert.deepEqual(contextHandler({ forkCacheKey: "pi-fork:test" })([...inherited, ...own]), [...inherited, own[0], own[2], own[3]]);
 	});
 
-	it("keeps a non-fanout child's own subagent wait call and result, and strips the parent's subagent history and parent-only messages, fanout or not", () => {
-		const wait = { role: "assistant", content: [{ type: "toolCall", id: "call_wait", name: "subagent", arguments: { action: "wait", id: "r-1" } }], timestamp: FORKED_AT + 3 };
-		const waited = { role: "toolResult", toolCallId: "call_wait", toolName: "subagent", content: [{ type: "text", text: "Result [r-1]: /tmp/r-1.json" }], isError: false, timestamp: FORKED_AT + 4 };
-		const messages = [user(10), notice(20), call(30), result(40), user(FORKED_AT + 1), notice(FORKED_AT + 2), wait, waited];
+	it("treats every subagent tool like subagent: strips the parent's calls and results, keeps the child's own wait", () => {
+		const parentCall = (timestamp: number, name: string) => ({ role: "assistant", content: [{ type: "toolCall", id: `call_${timestamp}`, name, arguments: {} }], timestamp });
+		const parentResult = (timestamp: number, toolName: string) => ({ role: "toolResult", toolCallId: `call_${timestamp}`, toolName, content: [], isError: false, timestamp });
+		const wait = { role: "assistant", content: [{ type: "toolCall", id: "call_wait", name: "subagent_wait", arguments: { id: "r-1" } }], timestamp: FORKED_AT + 3 };
+		const waited = { role: "toolResult", toolCallId: "call_wait", toolName: "subagent_wait", content: [{ type: "text", text: "Run r-1 is done" }], isError: false, timestamp: FORKED_AT + 4 };
+		const unrelated = [parentCall(80, "subagent_report_correct_external"), parentResult(81, "subagent_report_correct_external")];
+		const inherited = [user(10), parentCall(30, "subagent_status"), parentResult(40, "subagent_status"), parentCall(50, "subagent_workflow"), parentResult(60, "subagent_workflow"), parentCall(70, "subagent_report_correct"), parentResult(71, "subagent_report_correct"), ...unrelated];
+		const own = [user(FORKED_AT + 1), notice(FORKED_AT + 2), wait, waited];
+		const messages = [...inherited, ...own];
+		const visible = [inherited[0], ...unrelated, own[0], wait, waited];
 
-		assert.deepEqual(contextHandler({})(messages), [messages[0], messages[4], wait, waited]);
-		assert.deepEqual(contextHandler({ fanoutChild: true })(messages), [messages[0], messages[4], wait, waited]);
+		assert.deepEqual(contextHandler({})(messages), visible);
+		assert.deepEqual(contextHandler({ fanoutChild: true })(messages), visible);
+		assert.deepEqual(contextHandler({ forkCacheKey: "pi-fork:test" })(messages), [...inherited, own[0], wait, waited]);
 	});
 });

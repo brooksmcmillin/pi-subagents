@@ -1,6 +1,7 @@
 import * as path from "node:path";
 
-export const HERDR_PI_PROTOCOL = 1;
+// Protocol 2 requires the bridge to check the machine agent’s subagentOnlyExtensions before acknowledging configuration.
+export const HERDR_PI_PROTOCOL = 2;
 export const HERDR_PI_MAX_FRAME_BYTES = 1024 * 1024;
 export const HERDR_PI_MAX_ACCEPTANCE_PROMPT_BYTES = 256 * 1024;
 export const HERDR_PI_MODE_ENV = "PI_SUBAGENTS_HERDR_BRIDGE";

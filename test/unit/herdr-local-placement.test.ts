@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
+import packageJson from "../../package.json" with { type: "json" };
 import registerHerdrPiBridge from "../../src/extension/herdr-pi-bridge.ts";
 import type { ChildSessionLaunch } from "../../src/runs/shared/child-session.ts";
 import { resolveMachinePlacement } from "../../src/runs/shared/herdr-machine.ts";
@@ -129,6 +130,21 @@ describe("Herdr placement on this machine (machine 'local' in Herdr)", { skip: p
 		} finally { await child?.dispose(); handlers.get("session_shutdown")?.(); restorePane(); }
 	});
 
+	it("rejects the old bridge before dispatch even when its package version matches", async () => {
+		const cwd = process.cwd(), machine: HerdrLocalMachineReference = { provider: "herdr", id: "local", socket, cwd };
+		onAgentStart = (created) => {
+			const env = created.env as Record<string, string>, runtimeDir = env[HERDR_PI_RUNTIME_DIR_ENV]!;
+			fs.writeFileSync(path.join(runtimeDir, "manifest.json"), JSON.stringify({
+				runId: env[HERDR_PI_RUN_ENV], nativeSessionId: "native", socketPath: path.join(runtimeDir, "bridge.sock"),
+				packageVersion: packageJson.version, protocol: 1,
+			}));
+		};
+		const launch: ChildSessionLaunch = { cwd, machine, remoteResources: { agent: "worker" }, storage: { kind: "memory" }, extensionPaths: [], ambientExtensions: true, hooks: [], noSkills: true, noContextFiles: true, tools: ["read"], runtime };
+		await assert.rejects(createHerdrPiSession(launch), /bridge version mismatch .*protocol 1, local .* protocol 2/u);
+		assert.equal(requests.some(({ method }) => method === "agent.prompt"), false);
+		assert.deepEqual(requests.filter(({ method }) => method === "pane.close").map(({ params }) => params.pane_id), ["p1"]);
+	});
+
 	it("refuses a placed child whose remote Pi ran another thinking level when PI_SUBAGENT_STRICT_THINKING is set, and closes its pane", async () => {
 		const cwd = process.cwd(), machine: HerdrLocalMachineReference = { provider: "herdr", id: "local", socket, cwd };
 		const handlers = new Map<string, Function>(), pi = { registerTool() {}, registerCommand() {}, on(name: string, handler: Function) { handlers.set(name, handler); }, getActiveTools: () => ["read"], setActiveTools() {}, getThinkingLevel: () => "medium" };
@@ -155,7 +171,7 @@ describe("Herdr placement on this machine (machine 'local' in Herdr)", { skip: p
 		// Herdr inside a Rex tab: its panes inherit REX_SESSION, and Herdr is where this Pi is drawn.
 		assert.deepEqual(resolveMachinePlacement({ machine: "local", cwd: dir, env: { ...herdrPane, HERDR_SESSION: "work", REX_SESSION: "session:outer", REX_BIN_DIR: path.join(dir, "no-rex") }, settings: {} }).machine, { provider: "herdr", id: "local", socket, session: "work", cwd: dir });
 		assert.throws(() => resolveMachinePlacement({ machine: "local", cwd: dir, env: { ...herdrPane, HERDR_PANE_ID: "w9:p9" }, settings: {} }), /did not return it: herdr pane get w9:p9 exited with code 1: pane not found/u);
-		for (const env of [{ PATH: process.env.PATH ?? "/usr/bin:/bin" }, { ...herdrPane, HERDR_PANE_ID: " " }, { ...herdrPane, HERDR_ENV: "0" }]) assert.throws(() => resolveMachinePlacement({ machine: "local", cwd: dir, env, settings: {} }), /running in neither Herdr \(HERDR_ENV=1 with HERDR_PANE_ID\), Herdr Core \(HC_TERMINAL_ID\), nor Rex \(REX_SESSION\)\.$/u);
+		for (const env of [{ PATH: process.env.PATH ?? "/usr/bin:/bin" }, { ...herdrPane, HERDR_PANE_ID: " " }, { ...herdrPane, HERDR_ENV: "0" }]) assert.throws(() => resolveMachinePlacement({ machine: "local", cwd: dir, env, settings: {} }), /running in neither Herdr \(HERDR_ENV=1 with HERDR_PANE_ID\), Herdr Core \(HC_TERMINAL_ID\), nor Rex \(REX_SESSION or REX_BLOCK\)\.$/u);
 	});
 	it("runs local scripts with this process's PATH, kept literally", () => {
 		// A quote and a dollar sign are what shell re-quoting or expansion would damage; the

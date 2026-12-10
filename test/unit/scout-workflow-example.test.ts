@@ -8,12 +8,12 @@ for (const lineEnding of ["\n", "\r\n"]) it(`executes the shared-schema scout ex
 	const docs = readFileSync(new URL("../../docs/workflows.md", import.meta.url), "utf8").replace(/\r?\n/g, lineEnding);
 	const section = docs.split(/### Reuse scouting output contracts\r?\n/)[1]!.split("### Named workflow resources")[0]!;
 	const input = JSON.parse(section.match(/```json\r?\n([\s\S]*?)\r?\n```/)![1]!);
-	assert.equal(input.action, "validate");
+	assert.equal(input.validate, true);
 	assert.equal("error" in normalizeWorkflowArgs(input.args), false);
-	assert.equal(validateWorkflowScript(input.options.script).ok, true);
+	assert.equal(validateWorkflowScript(input.script).ok, true);
 	const launches: Array<{ key: string; params: Record<string, unknown> }> = [];
 	const result = await runWorkflowScript({
-		script: input.options.script,
+		script: input.script,
 		args: input.args,
 		async launch(key, params) {
 			launches.push({ key, params });

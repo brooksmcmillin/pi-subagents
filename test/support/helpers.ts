@@ -111,10 +111,6 @@ interface MinimalCtx {
 	model?: { provider: string; id?: string };
 }
 
-export function guideTaughtEntries(): unknown[] {
-	return [{ type: "message", message: { role: "toolResult", details: { taught: ["guide"] } } }];
-}
-
 export function makeMinimalCtx(
 	cwd: string,
 	models: Array<{ provider: string; id: string }> = [
@@ -129,7 +125,7 @@ export function makeMinimalCtx(
 		sessionManager: {
 			getSessionId: () => "session-123",
 			getSessionFile: () => null,
-			buildContextEntries: guideTaughtEntries,
+			buildContextEntries: () => [],
 		},
 		modelRegistry: {
 			getAvailable: () => models,

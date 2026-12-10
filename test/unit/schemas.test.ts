@@ -186,7 +186,6 @@ describe("SubagentParams schema", { skip: !schemasAvailable ? "typebox not avail
 		assert.equal(anyOfBranches(workflow).find((branch) => branch.type === "string")?.minLength, 1);
 		assert.match(String(workflow?.description ?? ""), /reply fence/);
 		assert.match(String(workflow?.description ?? ""), /\.\/flow\.js.*named resource/);
-		assert.match(String(workflow?.description ?? ""), /omit.*options\.script/i);
 		assert.match(String(workflow?.description ?? ""), /no runs.host/);
 		const args = SubagentParams?.properties?.args;
 		assert.equal(args?.type, "object");
@@ -248,9 +247,9 @@ describe("SubagentParams schema", { skip: !schemasAvailable ? "typebox not avail
 		assert.equal(actionSchema.minLength, 1);
 		assert.equal(actionSchema.enum, undefined);
 		const description = String(actionSchema.description ?? "");
-		assert.match(description, /Management\/control/);
-		assert.match(description, /Validate.*launch script input/);
-		assert.match(description, /\{action:"guide",options:\{topic:"tool-reference"\}\}/);
+		assert.match(description, /Management\/control only; omit for execution/);
+		assert.match(description, /validate accepts workflow: true or a script path/);
+		assert.match(description, /docs\/tool-reference\.md/);
 		assert.doesNotMatch(description, /orchestration\./);
 	});
 

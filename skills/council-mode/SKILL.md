@@ -11,12 +11,12 @@ The parent selects the roster, relays only curated claims, decides validity, and
 
 Before launch, read:
 
-- Execution controls via `subagent({ action: "guide", options: { topic: "workflows" } })` and `subagent({ action: "guide", options: { topic: "tool-reference" } })`; read the relevant sections before launch.
+- Execution controls in the packaged [workflow guide](../../docs/workflows.md) and [tool reference](../../docs/tool-reference.md); read the relevant sections before launch.
 - `skills/council-mode/references/pass-contracts.md`
 
 ## Roster
 
-Run `subagent({ action: "list" })`, then choose 2-3 executable advisor names that start with `council-`. The prefix is convention only. Never use more than four advisors.
+Run `subagent_agents({ search: "council-", capabilities: true })`, then choose 2-3 executable advisor names that start with `council-`. The prefix is convention only. Never use more than four advisors.
 
 If fewer than two council profiles are available, fill with `oracle`, then `reviewer`. Launch fallback `oracle` with `context: "fork"`; let fallback `reviewer` use its normal profile context. Note fallbacks and known context modes in the memo. If fewer than two advisors remain, use the normal one-oracle consultation loop and label it degraded mode.
 
@@ -32,7 +32,7 @@ Pass 1 is independent reports. Pass 2 is one cross-exam. Run Pass 3 only when `-
 
 1. Write the council brief: question, scope, non-goals, evidence targets, roster, known advisor context modes, and pass cap.
 2. Tell the user the roster, context modes, and pass cap.
-3. Build one script using `runs.all` for Pass 1. Validate with `subagent({ action: "validate", options: { script } })`, then launch with `subagent({ async: true, options: { script } })` using the same source string and no `workflow` field. Use stable keys, `phase: "Council pass 1"`, concise labels, and `output: false` unless separate artifacts are useful. Set `context` only when the profile context is known or a fallback rule requires it.
+3. Build one script using `runs.all` for Pass 1. Validate with `subagent_workflow({ validate: true, script })`, then launch with `subagent_workflow({ async: true, script })` using the same source string. Use stable keys, `phase: "Council pass 1"`, concise labels, and `output: false` unless separate artifacts are useful. Set `context` only when the profile context is known or a fallback rule requires it.
 4. Return one aggregate Pass 1 receipt. On completion, tell the user completion count, agreement count, dispute count, and whether Pass 2 is needed.
 5. Synthesize the claim matrix in the parent: agreements, disputed claims, missing proof, owner decisions, and at most five material relay claims per advisor.
 6. For Pass 2, tell the user which claims are relayed and why they matter. Resume each advisor with a curated challenge packet. A resume needs a retained run id and task; it excludes `agent` and rejects `gate`. Record each new run id; Pass 3 resumes those latest ids with new stable keys.
