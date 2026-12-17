@@ -479,7 +479,12 @@ describe("supervisor ask registration", () => {
 			// Attach rejection handling before any assertion can abort the child.
 			void request!.catch(() => {});
 			await waitForCondition(() => runtime.notices.length > 0, "direct async ask notification");
-			await runtime.call("subagent_reply", { replyTo: runtime.notices[0]!.details!.requestId, message: "Use option A" });
+			const requestId = runtime.notices[0]!.details!.requestId!;
+			const questions = text(await runtime.call("subagent_status", {}));
+			assert.ok(questions.includes(requestId));
+			assert.match(questions, /Which option\?/);
+			assert.ok(questions.includes(`subagent_reply({replyTo:"${requestId}"`));
+			await runtime.call("subagent_reply", { replyTo: requestId, message: "Use option A" });
 			assert.match(text(await request), /Use option A/);
 		} finally {
 			abort.abort();
