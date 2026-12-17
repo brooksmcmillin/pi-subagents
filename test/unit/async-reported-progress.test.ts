@@ -17,6 +17,40 @@ function toolCall(id: string, message: string, isError = false): unknown[] {
 }
 
 describe("async reported progress", () => {
+	it("routes a supervisor ask by its own tool when a read starts in the same millisecond", async (t) => {
+		t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-supervisor-ask-"));
+		t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+		const ask = (toolCallId: string) => [
+			{ type: "tool_execution_start", toolName: "intercom", toolCallId, args: { action: "ask" } },
+			{ type: "tool_execution_end", toolName: "intercom", toolCallId },
+		];
+		fs.writeFileSync(path.join(root, "pending-ask.json"), JSON.stringify({ jsonl: [
+			{ type: "tool_execution_start", toolName: "read", toolCallId: "first", args: { path: "other.ts" } },
+			...ask("ask"),
+			{ type: "tool_execution_end", toolName: "read", toolCallId: "first" },
+			...ask("next"),
+			...ask("ask"),
+			...ask("next"),
+		] }));
+		await runSubagent({
+			id: "ask", steps: [{ agent: "worker", task: "Ask for a decision" }], controlIntercomTarget: "parent",
+			resultPath: path.join(root, "result.json"), cwd: root, asyncDir: root, sessionId: "ask-test",
+			artifactConfig: { enabled: false }, share: false, placeholder: "{previous}",
+		}, createFakeChildSessions(() => root).factory);
+		const requests = fs.readFileSync(path.join(root, "events.jsonl"), "utf8").trim().split("\n")
+			.map(line => JSON.parse(line)).filter(record => record.event?.reason === "supervisor_request");
+		assert.deepEqual(requests.map(request => request.event.toolCallId), ["ask", "next"]);
+		for (const request of requests) {
+			assert.equal(request.event.currentTool, "intercom");
+			assert.equal(request.event.currentPath, undefined);
+			for (const text of [request.noticeText, request.intercom.message]) {
+				assert.match(text, /intercom pending/);
+				assert.doesNotMatch(text, /subagent_reply/);
+			}
+		}
+	});
+
 	it("persists each parallel child's latest successful first line in the restored status summary", async () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-async-reported-progress-"));
 		const queue = path.join(root, "queue");

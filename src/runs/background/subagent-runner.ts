@@ -3197,10 +3197,10 @@ export async function runSubagent(
 					turns: step.turnCount,
 					tokens: step.tokens?.total,
 					toolCount: step.toolCount,
-					currentTool: step.currentTool,
+					currentTool: event.toolName,
 					toolCallId: event.toolCallId,
 					currentToolDurationMs: 0,
-					currentPath: step.currentPath,
+					currentPath,
 				})));
 			}
 		} else if (event.type === "tool_execution_end") {

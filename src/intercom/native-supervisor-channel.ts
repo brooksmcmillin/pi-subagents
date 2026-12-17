@@ -578,14 +578,11 @@ function requestVisibleText(request: PendingSupervisorRequest): string {
 		`Child index: ${request.childIndex}`,
 		"",
 		...requestBodyLines(request),
+		"",
+		"State at request: running, waiting for your reply. Do not resume a waiting child.",
+		`Reply with: ${supervisorReplyHint(request.id)}`,
+		`If the request is no longer pending, check ${toolCall("subagent_status", { id: request.runId })}.`,
 	];
-	if (request.expectsReply) {
-		lines.push("", "State at request: running, waiting for your reply. Do not resume a waiting child.",
-			`Reply with: ${supervisorReplyHint(request.id)}`,
-			`If the request is no longer pending, check ${toolCall("subagent_status", { id: request.runId })}.`);
-	} else {
-		lines.push("", `Live guidance: ${toolCall("subagent_steer", { id: request.runId, message: "...", index: request.childIndex })}`);
-	}
 	return lines.join("\n").trimEnd();
 }
 

@@ -198,7 +198,8 @@ export function shouldNotifyControlEvent(config: ResolvedControlConfig, event: C
 export function controlNotificationKey(event: ControlEvent, childIntercomTarget?: string): string {
 	const childKey = childIntercomTarget ?? (event.index === undefined ? event.runId : `${event.runId}:${event.index}`);
 	const contextHash = createHash("sha256").update(formatControlNudge(event)).digest("hex").slice(0, 8);
-	const callKey = event.reason === "tool_open_threshold" && event.toolCallId ? `:${event.toolCallId}` : event.reason === "check_in" ? `:${event.elapsedMs ?? event.ts}` : "";
+	const perCall = event.reason === "tool_open_threshold" || event.reason === "supervisor_request";
+	const callKey = perCall && event.toolCallId ? `:${event.toolCallId}` : event.reason === "check_in" ? `:${event.elapsedMs ?? event.ts}` : "";
 	return `${childKey}:${event.type}:${event.reason ?? "idle"}${callKey}:${contextHash}`;
 }
 
@@ -248,7 +249,8 @@ export function formatControlNoticeMessage(event: ControlEvent, childIntercomTar
 		`Signal: ${event.message}`,
 		facts ? `Facts: ${facts}` : undefined,
 	];
-	const status = `Status: ${toolCall("subagent_status", { id: runTarget })}`;
+	const statusCommand = toolCall("subagent_status", { id: runTarget });
+	const status = `Status: ${statusCommand}`;
 	const interrupt = `Interrupt: ${toolCall("subagent_stop", { ids: [runTarget], interrupt: true })}`;
 	const lines = (items: Array<string | undefined>) => items.filter((line): line is string => Boolean(line)).join("\n");
 	if (event.type === "active_long_running") {
@@ -282,8 +284,8 @@ export function formatControlNoticeMessage(event: ControlEvent, childIntercomTar
 			"State at request: running, waiting for a supervisor reply. Do not resume a waiting child.",
 			event.currentTool === "intercom"
 				? "Check intercom pending and reply there if still pending."
-				: `Find the matching child question with ${toolCall("subagent_status")}. Use subagent_reply with its request ID, not the run ID.`,
-			`Run state only: ${toolCall("subagent_status", { id: runTarget })}`,
+				: `Find the matching child question with ${toolCall("subagent_status")}. Use subagent_reply with its request ID, not the run ID. If no matching question appears, check intercom pending for an external request.`,
+			`Run state only: ${statusCommand}`,
 		]);
 	}
 	return lines([

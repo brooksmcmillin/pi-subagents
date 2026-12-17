@@ -374,7 +374,8 @@ describe("subagent control attention state", () => {
 		assert.ok(message.includes(`subagent_status({id:"${event.runId}"})`));
 		assert.ok(message.includes("subagent_status({})"));
 		assert.match(message, /subagent_reply/);
-		assert.doesNotMatch(message, /subagent_(resume|steer|stop)\(|intercom pending/);
+		assert.match(message, /If no matching question appears.*intercom pending/);
+		assert.doesNotMatch(message, /subagent_(resume|steer|stop)\(/);
 
 		const external = formatControlNoticeMessage({ ...event, currentTool: "intercom" });
 		for (const notice of [message, external]) assert.match(notice, /at request: running, waiting for .*reply/i);
