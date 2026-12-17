@@ -371,9 +371,16 @@ describe("subagent control attention state", () => {
 
 		const message = formatControlNoticeMessage(event, "subagent-worker-78f659a3");
 
-		assert.match(message, /Supervisor request: reply to the pending request/);
-		assert.match(message, /subagent_status lists no child question/);
-		assert.match(message, /intercom pending/);
+		assert.ok(message.includes(`subagent_status({id:"${event.runId}"})`));
+		assert.ok(message.includes("subagent_status({})"));
+		assert.match(message, /subagent_reply/);
+		assert.match(message, /If no matching question appears.*intercom pending/);
+		assert.doesNotMatch(message, /subagent_(resume|steer|stop)\(/);
+
+		const external = formatControlNoticeMessage({ ...event, currentTool: "intercom" });
+		for (const notice of [message, external]) assert.match(notice, /at request: running, waiting for .*reply/i);
+		assert.match(external, /intercom pending/);
+		assert.doesNotMatch(external, /subagent_reply|subagent_resume\(/);
 	});
 
 	it("formats active-long-running notices as informational", () => {

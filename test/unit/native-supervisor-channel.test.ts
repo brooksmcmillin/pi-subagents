@@ -1153,7 +1153,9 @@ describe("native supervisor channel", () => {
 			assert.match(sent[0]?.content ?? "", /Subagent requests a structured supervisor interview\./);
 			assert.match(sent[0]?.content ?? "", /Should this change be applied\?/);
 			assert.ok(sent[0]?.content?.includes(`Reply with: subagent_reply({replyTo:"${requestId}", message:"..."})`));
-			assert.ok(sent[0]?.content?.includes(`Live guidance: subagent_steer({id:"${runId}", message:"...", index:2}) (Reply to the pending request first.)`));
+			assert.match(sent[0]?.content ?? "", /at request: running, waiting for .*reply/i);
+			assert.ok(sent[0]?.content?.includes(`subagent_status({id:"${runId}"})`));
+			assert.doesNotMatch(sent[0]?.content ?? "", /subagent_(steer|resume)\(/);
 			assert.doesNotMatch(sent[0]?.content ?? "", /Child intercom target:|child-worker/);
 			assert.deepEqual(sent[0]?.details, {
 				id: requestId,
@@ -1197,7 +1199,7 @@ describe("native supervisor channel", () => {
 		}
 	});
 
-	it("keeps message-less interview metadata visible to the parent model", () => {
+	it("keeps message-less interview metadata visible to the parent model", async () => {
 		const currentSessionId = `session-${randomUUID()}`;
 		const runId = `run-${randomUUID()}`;
 		const requestId = writeRequest({ sessionId: currentSessionId, runId, reason: "interview_request", message: "", interview: { approved: "boolean" } });
@@ -1219,8 +1221,14 @@ describe("native supervisor channel", () => {
 		};
 		const channel = createNativeSupervisorChannel(pi as never, makeState(currentSessionId, ctx));
 
-		channel.start();
-		channel.dispose();
+		try {
+			channel.start();
+			const pending = await channel.runParentAction({ action: "pending" });
+			assert.match(pending.content[0]!.text, /"approved": "boolean"/);
+			assert.ok(pending.content[0]!.text.includes(`replyTo:"${requestId}"`));
+		} finally {
+			channel.dispose();
+		}
 
 		assert.equal(sent.length, 1);
 		assert.match(sent[0]?.content ?? "", /Structured response requested/);

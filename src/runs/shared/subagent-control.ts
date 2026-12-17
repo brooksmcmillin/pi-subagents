@@ -198,7 +198,8 @@ export function shouldNotifyControlEvent(config: ResolvedControlConfig, event: C
 export function controlNotificationKey(event: ControlEvent, childIntercomTarget?: string): string {
 	const childKey = childIntercomTarget ?? (event.index === undefined ? event.runId : `${event.runId}:${event.index}`);
 	const contextHash = createHash("sha256").update(formatControlNudge(event)).digest("hex").slice(0, 8);
-	const callKey = event.reason === "tool_open_threshold" && event.toolCallId ? `:${event.toolCallId}` : event.reason === "check_in" ? `:${event.elapsedMs ?? event.ts}` : "";
+	const perCall = event.reason === "tool_open_threshold" || event.reason === "supervisor_request";
+	const callKey = perCall && event.toolCallId ? `:${event.toolCallId}` : event.reason === "check_in" ? `:${event.elapsedMs ?? event.ts}` : "";
 	return `${childKey}:${event.type}:${event.reason ?? "idle"}${callKey}:${contextHash}`;
 }
 
@@ -248,7 +249,8 @@ export function formatControlNoticeMessage(event: ControlEvent, childIntercomTar
 		`Signal: ${event.message}`,
 		facts ? `Facts: ${facts}` : undefined,
 	];
-	const status = `Status: ${toolCall("subagent_status", { id: runTarget })}`;
+	const statusCommand = toolCall("subagent_status", { id: runTarget });
+	const status = `Status: ${statusCommand}`;
 	const interrupt = `Interrupt: ${toolCall("subagent_stop", { ids: [runTarget], interrupt: true })}`;
 	const lines = (items: Array<string | undefined>) => items.filter((line): line is string => Boolean(line)).join("\n");
 	if (event.type === "active_long_running") {
@@ -276,13 +278,19 @@ export function formatControlNoticeMessage(event: ControlEvent, childIntercomTar
 		]);
 	}
 
-	const supervisorHint = event.reason === "supervisor_request"
-		? "Supervisor request: reply to the pending request. If subagent_status lists no child question, check intercom pending because an external intercom tool may own the request."
-		: undefined;
+	if (event.reason === "supervisor_request") {
+		return lines([
+			...head("Subagent needs attention"),
+			"State at request: running, waiting for a supervisor reply. Do not resume a waiting child.",
+			event.currentTool === "intercom"
+				? "Check intercom pending and reply there if still pending."
+				: `Find the matching child question with ${toolCall("subagent_status")}. Use subagent_reply with its request ID, not the run ID. If no matching question appears, check intercom pending for an external request.`,
+			`Run state only: ${statusCommand}`,
+		]);
+	}
 	return lines([
 		...head("Subagent needs attention"),
 		event.recentFailureSummary ? `Recent failures: ${event.recentFailureSummary}` : undefined,
-		supervisorHint,
 		"Hint: Inspect status first unless the run is clearly blocked. Use steer for a top-level live async child, routed resume for a live nested child, or resume to revive a paused/completed/failed child.",
 		`Top-level live async nudge: ${steerCommand}`,
 		`Routed live nested nudge: ${nestedResumeCommand}`,

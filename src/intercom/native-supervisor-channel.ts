@@ -554,7 +554,20 @@ function formatPendingLine(request: PendingSupervisorRequest): string {
 	const replyHint = request.expectsReply ? ` Reply: ${supervisorReplyHint(request.id)}` : "";
 	const header = `${pendingHeader(request)}${replyHint}`;
 	// The request notice can be missed; pending is the parent's only way to read the question again.
-	return request.message ? `${header}\n  ${request.message.replace(/\n/g, "\n  ")}` : header;
+	const body = requestBodyLines(request).join("\n");
+	return body ? `${header}\n  ${body.replace(/\n/g, "\n  ")}` : header;
+}
+
+function requestBodyLines(request: PendingSupervisorRequest): string[] {
+	const lines = request.message ? [request.message] : [];
+	if (request.reason === "interview_request") {
+		lines.push(
+			"",
+			"Structured response requested. Reply with JSON, optionally fenced in ```json, matching the requested interview shape.",
+		);
+		if (request.interview !== undefined) lines.push(JSON.stringify(request.interview, null, "\t"));
+	}
+	return lines;
 }
 
 function requestVisibleText(request: PendingSupervisorRequest): string {
@@ -563,18 +576,13 @@ function requestVisibleText(request: PendingSupervisorRequest): string {
 		`Run: ${request.runId}`,
 		`Agent: ${request.agent}`,
 		`Child index: ${request.childIndex}`,
+		"",
+		...requestBodyLines(request),
+		"",
+		"State at request: running, waiting for your reply. Do not resume a waiting child.",
+		`Reply with: ${supervisorReplyHint(request.id)}`,
+		`If the request is no longer pending, check ${toolCall("subagent_status", { id: request.runId })}.`,
 	];
-	lines.push("");
-	if (request.message) lines.push(request.message);
-	if (request.reason === "interview_request") {
-		lines.push(
-			"",
-			"Structured response requested. Reply with JSON, optionally fenced in ```json, matching the requested interview shape.",
-		);
-		if (request.interview !== undefined) lines.push(JSON.stringify(request.interview, null, "\t"));
-	}
-	if (request.expectsReply) lines.push("", `Reply with: ${supervisorReplyHint(request.id)}`);
-	lines.push("", `Live guidance: ${toolCall("subagent_steer", { id: request.runId, message: "...", index: request.childIndex })}${request.expectsReply ? " (Reply to the pending request first.)" : ""}`);
 	return lines.join("\n").trimEnd();
 }
 
