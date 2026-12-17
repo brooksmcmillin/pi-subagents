@@ -170,13 +170,21 @@ describe("a forked child's requests", () => {
 describe("a forked child's session-affinity header", () => {
 	const anthropic = (compat?: Record<string, unknown>, id = "claude") => ({ api: "anthropic-messages", provider: "gateway", id, ...(compat ? { compat } : {}) }) as never;
 	const reply = (timestamp: number, model: string) => ({ role: "assistant", content: [], api: "anthropic-messages", provider: "gateway", model, timestamp }) as unknown as Message;
-	const parentModel = modelBefore([reply(30, "claude"), user(FORKED_AT + 1), reply(FORKED_AT + 2, "other")], FORKED_AT);
+	const projected = (...messages: Message[]) => messages.map((message) => ({ sourceEntry: { type: "message" }, messages: [message] })) as never[];
+	const parentModel = modelBefore(projected(reply(30, "claude"), user(FORKED_AT + 1), reply(FORKED_AT + 2, "other")), FORKED_AT);
 
 	it("names the parent session where Pi sends one", () => {
 		const headers: Record<string, string> = {};
 		applyForkSessionAffinity(headers, anthropic({ sendSessionAffinityHeaders: true, sessionAffinityFormat: "openrouter" }), "parent-session", parentModel);
 		applyForkSessionAffinity(headers, anthropic({ sendSessionAffinityHeaders: true }), "parent-session", parentModel);
 		assert.deepEqual(headers, { "x-session-id": "parent-session", "x-session-affinity": "parent-session" });
+	});
+
+	it("names the parent session when the fork was made in the parent's first turn", () => {
+		const startedOn = { sourceEntry: { type: "model_change", timestamp: new Date(10).toISOString(), provider: "gateway", modelId: "claude" }, messages: [] } as never;
+		const headers: Record<string, string> = {};
+		applyForkSessionAffinity(headers, anthropic({ sendSessionAffinityHeaders: true }), "parent-session", modelBefore([startedOn, ...projected(user(20))], FORKED_AT));
+		assert.deepEqual(headers, { "x-session-affinity": "parent-session" });
 	});
 
 	it("adds nothing where Pi sends no session-affinity header", () => {
@@ -342,6 +350,54 @@ describe("a forked child session", () => {
 		for (const request of requests) assert.equal(request.declarations, parentDeclarations, "the same tools, order and definitions as the parent");
 	});
 
+	const callFromScript = (code: string) => [fauxAssistantMessage(fauxToolCall("codemode", { code }, { id: "call_codemode_1" }), { stopReason: "toolUse" }), fauxAssistantMessage("done")];
+	const scriptResult = (request: Request) => request.results.find((entry) => (entry as { toolName?: string }).toolName === "codemode") as (Message & { isError?: boolean; content: Array<{ text?: string }> }) | undefined;
+	const MANAGEMENT = ["subagent_agents", "subagent_status", "subagent_steer", "subagent_resume", "subagent_stop", "subagent_reply", "subagent_workflow"];
+
+	it("with subagent and codemode in its tools, declares subagent and subagent_wait and calls the other subagent tools from a script", async () => {
+		const requests = await run({ sessionFile: path.join(root, "codemode-child.jsonl"), tools: ["read", "subagent", "codemode"], replies: callFromScript("return await tools.subagent_agents({});") });
+
+		assert.equal(requests[0]!.aborted, false, "the allowlist check accepts the left-out declarations");
+		assert.deepEqual(requests[0]!.tools.filter((name) => name.startsWith("subagent") || name === "codemode"), ["subagent", "subagent_wait", "codemode"]);
+		const result = scriptResult(requests[1]!);
+		assert.notEqual(result?.isError, true, JSON.stringify(result?.content));
+		assert.match(result!.content.map((part) => part.text ?? "").join("\n"), /^Script completed[\s\S]*Executable agents/);
+	});
+
+	it("sends the tool declarations a codemode parent sent, which left out the subagent tools its scripts call, and declares its own after them", async () => {
+		const { forkFile, parentTools, parentSystem } = await forkOfParent("codemode", { tools: ["read", "bash", "ls", "subagent", "codemode"] });
+
+		const plain = await run({ sessionFile: forkFile, tools: ["read", "codemode"], replies: [fauxAssistantMessage("done")], forkCacheKey: "pi-fork:test" });
+		const fanout = await run({ sessionFile: forkFile, tools: ["read", "subagent", "codemode"], replies: callFromScript("return await tools.subagent_status({ id: 'none' }).catch((error) => error.message);"), forkCacheKey: "pi-fork:test" });
+
+		assert.deepEqual(parentTools.filter((name) => name.startsWith("subagent") || name === "codemode"), ["subagent", "subagent_wait", "codemode"]);
+		const firstDeclarations = (messages: Message[]) => JSON.stringify((messages.find((entry) => entry.role === "system") as SystemMessage).toolsAdded);
+		for (const request of [...plain, ...fanout]) {
+			assert.equal(request.aborted, false);
+			assert.equal(firstDeclarations(request.messages), firstDeclarations(parentSystem), "the parent's tool declarations, byte for byte");
+		}
+		for (const request of fanout) assert.ok(MANAGEMENT.every((name) => request.tools.includes(name)), `a fork declares its own subagent tools: ${request.tools.join(", ")}`);
+		assert.notEqual(scriptResult(fanout[1]!)?.isError, true, JSON.stringify(scriptResult(fanout[1]!)?.content));
+	});
+
+	it("sends the tool declarations a codemode parent sent when workflow scripts are disabled, whose hint does not name subagent_workflow", async () => {
+		const configDir = path.join(process.env.PI_CODING_AGENT_DIR!, "extensions", "subagent");
+		fs.mkdirSync(configDir, { recursive: true });
+		fs.writeFileSync(path.join(configDir, "config.json"), JSON.stringify({ disabledFeatures: ["workflow-scripts"] }));
+		try {
+			const { forkFile, parentTools, parentSystem } = await forkOfParent("codemode-no-scripts", { tools: ["read", "bash", "ls", "subagent", "codemode"] });
+
+			const plain = await run({ sessionFile: forkFile, tools: ["read", "codemode"], replies: [fauxAssistantMessage("done")], forkCacheKey: "pi-fork:test" });
+
+			assert.deepEqual(parentTools.filter((name) => name.startsWith("subagent") || name === "codemode"), ["subagent", "subagent_wait", "codemode"]);
+			const firstDeclarations = (messages: Message[]) => JSON.stringify((messages.find((entry) => entry.role === "system") as SystemMessage).toolsAdded);
+			assert.doesNotMatch(firstDeclarations(parentSystem), /subagent_workflow/);
+			for (const request of plain) assert.equal(firstDeclarations(request.messages), firstDeclarations(parentSystem), "the parent's tool declarations, byte for byte");
+		} finally {
+			fs.rmSync(path.join(configDir, "config.json"), { force: true });
+		}
+	});
+
 	it("keeps its working contact_supervisor in a background runner that loads this package as an ambient extension", async () => {
 		const extensions = path.join(process.env.PI_CODING_AGENT_DIR!, "extensions");
 		fs.mkdirSync(extensions, { recursive: true });
@@ -440,7 +496,7 @@ describe("a child's context handler", () => {
 			registerTool: () => {},
 			events: { on: () => () => {} },
 		} as never, { fanoutChild: false, depth: 1, fast: false, ...config });
-		const ctx = { model: { api: "anthropic-messages" }, sessionManager: { getHeader: () => ({ id: "fork", timestamp: new Date(FORKED_AT).toISOString() }), buildSessionProjection: () => ({ messages: [] }) } };
+		const ctx = { model: { api: "anthropic-messages" }, sessionManager: { getHeader: () => ({ id: "fork", timestamp: new Date(FORKED_AT).toISOString() }), buildSessionProjection: () => ({ messages: [], entries: [] }) } };
 		return (messages: unknown[]) => (handlers.get("context_with_system")!({ messages }, ctx) as { messages: unknown[] } | undefined)?.messages ?? messages;
 	};
 	const notice = (timestamp: number) => ({ role: "custom", customType: "subagent-notify", content: "done", display: false, timestamp });

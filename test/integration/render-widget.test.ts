@@ -160,7 +160,7 @@ describe("subagent async widget rendering", () => {
 				: [parent, child];
 			const full = buildWidgetLines(jobs, theme, 180).join("\n");
 			assert.equal(full.match(new RegExp(`[├└]─ (?:live )?${runningGlyphPattern} live-worker`, "g"))?.length, 1, full);
-			assert.match(full, status === "queued" ? /1 queued/ : /id: parent · 1\.0s/);
+			assert.match(full, status === "queued" ? /1 queued/ : /─ background\n\s+1\.0s\n/);
 			for (const rows of [12, 23]) withStdoutSize(rows, 100, () => {
 				resetWidgetLayout();
 				const { ctx, widgets } = createUiContext();
@@ -296,15 +296,54 @@ describe("subagent async widget rendering", () => {
 		assert.doesNotMatch(compact, /Plan:|next:|output:/i);
 
 		const narrow = buildWidgetLines([job], theme, 72);
-		assert.match(narrow[1] ?? "", /id: workflow · 1\/2 done · 1 active/);
+		assert.match(narrow[1] ?? "", /^\s+1\/2 done · 1 active/);
 		for (const line of narrow) assert.ok(visibleWidth(line) <= 72, `workflow row exceeds width: ${visibleWidth(line)}`);
 		const tightHeader = buildWidgetLines([{ ...job, description: "backlog-wave" }], theme, 40)[0] ?? "";
 		assert.match(tightHeader, /async workflow backlog-wave · background/);
 		assert.doesNotMatch(tightHeader, /workflow:/);
 		const longJob = { ...job, steps: job.steps.map((step, index) => ({ ...step, label: `${step.label} ${"with a deliberately long lane description ".repeat(4)}`, description: index === 1 ? `${step.description} ${"and more detail ".repeat(8)}` : step.description })) };
 		const truncated = buildWidgetLines([longJob], theme, 72);
-		assert.match(truncated[1] ?? "", /id: workflow · 1\/2 done · 1 active/);
+		assert.match(truncated[1] ?? "", /^\s+1\/2 done · 1 active/);
 		assert.ok(truncated.some((line) => line.includes("...")), "narrow lane rows should be truncated");
+	});
+
+	it("drops a lane's role only when its row renders that agent, not when a task mentions it", () => {
+		const job = {
+			asyncId: "role-run", asyncDir: "/tmp/role-run", status: "running", mode: "parallel", agents: ["worker", "worker"],
+			steps: [
+				{ index: 0, agent: "worker", status: "running", phase: "tests", workflowKey: "ask", sessionName: "worker: Ask worker to run tests" },
+				{ index: 1, agent: "worker", status: "running", phase: "routing", workflowKey: "fix", label: "Fix coworker routing" },
+			],
+		};
+		const text = buildWidgetLines([job], theme, 180).join("\n");
+		// The first row shows only the session task, which mentions `worker`; the lane line keeps the assignment.
+		assert.match(text, /Ask worker to run tests · running[^\n]*\n\s+ask · role:worker\n/, text);
+		// The second row renders `(worker)` after a label that contains `coworker`.
+		assert.match(text, /Fix coworker routing \(worker\) · running/, text);
+		assert.equal(text.match(/role:worker/g)?.length, 1, text);
+	});
+
+	it("cuts a long step label so the row keeps its badge and state, and the lane line keeps the rest", () => {
+		const label = "Review the long-running status surface for every renderer that formats parallel rows";
+		assert.ok(label.length > 80, "the label must not fit an 80-column row");
+		const job = {
+			asyncId: "long-label-run", asyncDir: "/tmp/long-label-run", status: "running", mode: "parallel", agents: ["reviewer", "writer"],
+			steps: [
+				{ index: 0, agent: "reviewer", status: "running", context: "fork", phase: "review", workflowKey: "review", label },
+				{ index: 1, agent: "writer", status: "pending", phase: "fix", workflowKey: "fix", label: "Fix" },
+			],
+		};
+		const lines = buildWidgetLines([job], theme, 80);
+		const text = lines.join("\n");
+		const row = lines.find((line) => line.includes("Review the long"))!;
+		assert.match(row, /… \[fork\] · running$/, text);
+		assert.match(text, /role:reviewer/, `the cut row no longer shows the agent, so the lane line does:\n${text}`);
+
+		// The same run as a workflow lane's child, on an expanded card next to another job, sits under two more prefixes.
+		const workflow = { asyncId: "wf-long", asyncDir: "/tmp/wf-long", mode: "workflow", status: "running", description: "wf", preflight: { version: 1, coverage: "complete", lanes: [{ key: "alpha" }] }, steps: [{ index: 0, workflowKey: "alpha", agent: "worker", label: "Alpha", status: "running", runId: job.asyncId }] };
+		const other = { asyncId: "other-run", asyncDir: "/tmp/other-run", status: "running", mode: "single", agents: ["worker"], steps: [{ index: 0, agent: "worker", status: "running" }] };
+		const nested = buildWidgetLines([workflow, { ...job, parentWorkflowRunId: workflow.asyncId, workflowKey: "alpha" }, other], theme, 80, true);
+		assert.match(nested.find((line) => line.includes("Review the long"))!, /… \[fork\] · running$/, nested.join("\n"));
 	});
 
 	it("projects known workflow metadata into a compact lane row", () => {
@@ -343,10 +382,14 @@ describe("subagent async widget rendering", () => {
 			chips: ["fresh"],
 		});
 		const text = buildWidgetLines([job], theme, 180).join("\n");
-		assert.match(text, /Review #1610 — Inspect the current status surface · role:reviewer · running/);
-		assert.match(text, /phase:fresh-review · gate:review required · next:review output · out:review\.md · ref:review · \[fresh\]/);
+		// The row names the lane, its role and state, so no identity line repeats them under it.
+		assert.match(text, /Review #1610 — Inspect the current status surface \(reviewer\) \[fresh\] · running/);
+		assert.doesNotMatch(text, /role:reviewer/);
+		// The row's badge already says [fresh], so the lane details leave the chip out.
+		assert.match(text, /phase:fresh-review · gate:review required · next:review output · out:review\.md · ref:review$/m);
 		assert.match(text, /Fix candidate/);
-		assert.match(text, /Fix candidate · role:writer · pending/);
+		assert.match(text, /Fix candidate \(writer\) · pending/);
+		assert.doesNotMatch(text, /role:writer/);
 		assert.match(text, /phase:implementation · next:await launch · out:fix\.md/);
 		assert.doesNotMatch(text, /lane:/);
 	});
@@ -441,6 +484,53 @@ describe("subagent async widget rendering", () => {
 		// A sibling directory whose bounded display matches the session's is a different directory.
 		const sibling = { ...job, asyncId: "long-sibling-dir-run", cwd: `${sessionDir}-sibling` };
 		assert.match(buildWidgetLines([sibling], theme, 180, true, undefined, sessionDir).join("\n"), /workspace:/);
+	});
+
+	it("states each fact of a running worktree child once in its card and its row", () => {
+		const now = Date.now();
+		const worker = (name: string) => ({
+			asyncId: `run-${name}`,
+			asyncDir: `/tmp/run-${name}`,
+			cwd: `/work/worktrees/app.${name}`,
+			status: "running",
+			mode: "single",
+			context: "fresh",
+			agents: ["worker"],
+			workflowKey: name,
+			activityState: "active_long_running",
+			lastActivityAt: now,
+			currentTool: "bash",
+			turnCount: 50,
+			toolCount: 73,
+			startedAt: now - 60_000,
+			updatedAt: now,
+			steps: [{ index: 0, agent: "worker", status: "running", context: "fresh", activityState: "active_long_running" }],
+		});
+		const jobs = [worker("feature-a"), worker("feature-b")];
+		const count = (text: string, pattern: RegExp) => text.match(new RegExp(pattern.source, "g"))?.length ?? 0;
+
+		const card = buildWidgetLines(jobs, theme, 180, false, undefined, "/work/session").join("\n");
+		const first = card.split(/├─|└─/)[1]!;
+		assert.match(first, /worker \[fresh\] · ⟳ 50 · 73 tool uses · 1m0s/);
+		assert.match(first, /⎿ {2}active but long-running · last activity now · bash\n/);
+		assert.match(first, /workspace:\/work\/worktrees\/app\.feature-a$/m);
+		assert.doesNotMatch(first, /role:worker/, "the row already names the agent and its state");
+		assert.equal(count(first, /\[fresh\]/), 1, first);
+		assert.equal(count(first, /long-running/), 1, first);
+		assert.doesNotMatch(first, /73 tools/, "the row's stats already count tool uses");
+
+		// Failed, partial and rejected rows share one glyph, so a finished run's lane line keeps its state.
+		const failed = buildWidgetLines([{ ...jobs[0]!, status: "failed", activityState: undefined }, jobs[1]!], theme, 180, false, undefined, "/work/session").join("\n");
+		assert.match(failed, /^\s+failed$/m, failed);
+
+		resetWidgetLayout();
+		withStdoutSize(40, 200, () => {
+			const ui = createUiContext();
+			renderWidget(ui.ctx as never, jobs, false, "rows");
+			const row = renderWidgetLines(ui.widgets.at(-1), 200)[1]!.trim();
+			assert.match(row, /^\S worker \[fresh\] · running · \[long-running\] · workspace:\/work\/worktrees\/app\.feature-a · ⟳ 50 · 73 tool uses · 1m0s · active but long-running · last activity now · bash$/);
+		});
+		resetWidgetLayout();
 	});
 
 	it("keeps a lane's workspace when it is Pi's launch directory but not the session's", () => {
@@ -569,7 +659,7 @@ describe("subagent async widget rendering", () => {
 
 		const text = buildWidgetLines([job], theme, 180).join("\n");
 		assert.match(text, /async workflow: host-run ─ background/);
-		assert.match(text, /id: host-run · 0\/2 done · 1 active · 1 blocked/);
+		assert.match(text, /^\s+0\/2 done · 1 active · 1 blocked/m);
 		assert.match(text, /ci-1 · active · CI checks/);
 		assert.match(text, /gate-1 · blocked · Review gate/);
 		assert.match(text, /bottleneck · gate-1 · blocked/);
@@ -1042,9 +1132,9 @@ describe("subagent async widget rendering", () => {
 		const text = lines.join("\n");
 		assert.match(text, /async subagent parallel \(3\) · background/);
 		assert.match(text, /parallel group · 3 agents running · 0\/3 done/);
-		assert.match(text, /Agent 1\/3: reviewer · running · active now · 5 turns · 18 tool uses · 44k token/);
-		assert.match(text, /Agent 2\/3: reviewer · running · active 2s ago · 4 turns · 13 tool uses · 22k token/);
-		assert.match(text, /Agent 3\/3: reviewer · running · grep \| 1\.0s · 3 turns · 11 tool uses · 19k token/);
+		assert.match(text, /Agent 1\/3: reviewer · running · ⟳ 5 · 18 tool uses · 44k token · active now/);
+		assert.match(text, /Agent 2\/3: reviewer · running · ⟳ 4 · 13 tool uses · 22k token · active 2s ago/);
+		assert.match(text, /Agent 3\/3: reviewer · running · ⟳ 3 · 11 tool uses · 19k token · grep \| 1\.0s/);
 		assert.match(text, /Press the expand key for live detail/);
 		assert.doesNotMatch(text, /widget truncated/);
 		assert.ok(lines.length <= 10, "collapsed component should stay under Pi's string-widget cap even though it bypasses it");
@@ -1145,7 +1235,7 @@ describe("subagent async widget rendering", () => {
 		resetWidgetLayout();
 	});
 
-	it("locks crowded collapsed widget height for the current terminal session", () => {
+	it("re-decides the crowded card's layout when runs leave the current terminal session", () => {
 		resetWidgetLayout();
 		withStdoutSize(30, 120, () => {
 			const now = 20_000;
@@ -1184,9 +1274,10 @@ describe("subagent async widget rendering", () => {
 				],
 			}]);
 			const settledLines = renderWidgetLines(ui.widgets.at(-1));
-			assert.equal(settledLines.length, 2, "the card shrinks to header plus the remaining job when jobs leave");
+			assert.equal(settledLines.length, 5, "with one run left, the card re-decides and shows its detail rows");
 			assert.equal(settledLines.filter((line) => line.trim() === "").length, 0);
-			assert.match(settledLines.join("\n"), /parallel · done/);
+			assert.match(settledLines.join("\n"), /async subagent parallel \(2\) · background/);
+			assert.match(settledLines.join("\n"), /parallel group · 2\/2 done/);
 
 			renderWidget(ui.ctx as never, []);
 			renderWidget(ui.ctx as never, [{ asyncId: "small", asyncDir: "/tmp/small", status: "running", agents: ["worker"], currentTool: "read" }]);
@@ -1302,7 +1393,7 @@ describe("subagent async widget rendering", () => {
 		resetWidgetLayout();
 	});
 
-	it("shrinks the progressive card without blank rows when root jobs leave (#2651)", () => {
+	it("returns to the detailed layout when root jobs leave a crowded card (#2651)", () => {
 		const singles = Array.from({ length: 6 }, (_, index) => ({
 			asyncId: `solo-${index}`, asyncDir: `/tmp/solo-${index}`, mode: "single", agents: ["worker"], status: "running", currentTool: "read",
 		}));
@@ -1325,7 +1416,10 @@ describe("subagent async widget rendering", () => {
 				for (let pass = 0; pass < 2; pass++) {
 					renderWidget(ui.ctx as never, after);
 					const lines = renderWidgetLines(ui.widgets.at(-1), 120);
-					assert.equal(lines.length, 2, `${rows} rows, pass ${pass}: ${lines.join("\n")}`);
+					// The compact card was what eight jobs needed; with one left, the terminal has room for its detail rows.
+					assert.equal(lines.length, 3, `${rows} rows, pass ${pass}: ${lines.join("\n")}`);
+					assert.match(lines[0]!.trimEnd(), /^ async subagent worker · background$/);
+					assert.match(lines[2]!.trimEnd(), /^ +⎿ +read$/);
 					assert.equal(lines.filter((line) => line.trim() === "").length, 0, lines.join("\n"));
 				}
 			});
@@ -1443,7 +1537,7 @@ describe("subagent async widget rendering", () => {
 			const lines = buildWidgetLines([job], theme, 220);
 			const text = lines.join("\n");
 			assert.match(text, /async workflow: workflow ─ background/);
-			assert.match(text, /id: workflow · 7\/9 done · 1 active · 1 queued/);
+			assert.match(text, /^\s+7\/9 done · 1 active · 1 queued/m);
 			assert.match(text, /issue-1695\.minimality-challenge · worker · active/);
 			assert.match(text, /issue-1695\.fresh-review · worker · queued/);
 			assert.doesNotMatch(text, /bottleneck ·/);
@@ -1579,8 +1673,15 @@ describe("subagent async widget rendering", () => {
 		};
 		for (const expanded of [false, true]) {
 			const text = buildWidgetLines([single], theme, 160, expanded).join("\n");
-			assert.match(text, /Fix it — Fix the bug in render · role:worker · running/, `${expanded ? "expanded" : "folded"}:\n${text}`);
+			// `Step 1/1: worker · running` already gives the role and state; the lane line keeps the label.
+			assert.match(text, /Step 1\/1: worker · running[^\n]*\n\s+Fix it — Fix the bug in render\n/, `${expanded ? "expanded" : "folded"}:\n${text}`);
+			assert.doesNotMatch(text, /role:worker/);
 		}
+		// A generated session name starts with the agent, so the row shows it there.
+		const named = { ...single, steps: [{ ...single.steps[0]!, sessionName: "worker: Fix it" }] };
+		const namedText = buildWidgetLines([named], theme, 160, false).join("\n");
+		assert.match(namedText, /Step 1\/1: worker: Fix it · running/, namedText);
+		assert.doesNotMatch(namedText, /role:worker/, namedText);
 	});
 
 	it("marks the workflow's own state on its expanded card, even when every lane finished", () => {
@@ -1614,8 +1715,8 @@ describe("subagent async widget rendering", () => {
 		const row = lines.findIndex((line) => /[├└]─ fan /.test(line));
 		const text = lines.join("\n");
 		assert.doesNotMatch(lines[row] ?? "", /alpha-model/, `the first agent's model is not the lane's:\n${text}`);
-		assert.equal(lines[row + 1]?.trim(), "960 tool uses · 9M token", `the lane's spend is the child's total:\n${text}`);
-		assert.ok(!lines.some((line) => /^ {4}100 turns · 300 tool uses$/.test(line)), `the first agent's spend is not the lane's:\n${text}`);
+		assert.equal(lines[row + 1]?.trim(), "⟳ 201 · 960 tool uses · 9M token", `the lane's spend is the child's total, with its agents' turns summed:\n${text}`);
+		assert.ok(!lines.some((line) => /^ {4}⟳ 100 · 300 tool uses$/.test(line)), `the first agent's spend is not the lane's:\n${text}`);
 		assert.match(text, /^ {6}├─ .*First half.*300 tool uses/m, `each agent row keeps its own stats, nested under the lane:\n${text}`);
 	});
 
@@ -1634,9 +1735,161 @@ describe("subagent async widget rendering", () => {
 			steps: [{ index: 0, agent: "reviewer", sessionName: "kid-session", label: "Kid", status: "running", context: "fork", model: "anthropic/kid-model", thinking: "medium", turnCount: 2 }],
 		};
 		const text = buildWidgetLines([parent, child], theme, 200, true).join("\n");
-		assert.match(text, /[├└]─ solo \S+ solo-session \(worker\) · active \(openai\/solo-model · thinking high\)/, text);
-		assert.match(text, /[├└]─ kid \S+ kid-session \(reviewer\) \[fork\] · active \(anthropic\/kid-model · thinking medium\)/, text);
+		assert.match(text, /[├└]─ solo \S+ solo-session \(worker\) \(openai\/solo-model · thinking high\) · active/, text);
+		assert.match(text, /[├└]─ kid \S+ kid-session \(reviewer\) \[fork\] \(anthropic\/kid-model · thinking medium\) · active/, text);
+		// A one-stage lane's row carries its badge, so the stage details under it don't repeat it.
+		const kid = text.slice(text.search(/[├└]─ kid /), text.search(/[├└]─ done /));
+		assert.equal(kid.match(/\[fork\]/g)?.length, 1, kid);
 		assert.match(text, /[├└]─ done ✓ scout \(openai\/done-model · thinking low\)/, `a finished lane keeps its model on its row:\n${text}`);
+	});
+
+	it("drops a long lane model badge before the lane's state and facts", () => {
+		const parent = {
+			asyncId: "wf-narrow", asyncDir: "/tmp/wf-narrow", mode: "workflow", status: "running", description: "narrow", startedAt: 1_000, updatedAt: 100_000,
+			steps: [{ index: 0, workflowKey: "kid", agent: "researcher", label: "Kid", status: "running", runId: "run-narrow" }],
+		};
+		const child = {
+			asyncId: "run-narrow", asyncDir: "/tmp/run-narrow", parentWorkflowRunId: "wf-narrow", workflowKey: "kid", mode: "single", agents: ["researcher"], status: "running",
+			startedAt: 10_000, updatedAt: 100_000, turnCount: 4,
+			steps: [{ index: 0, agent: "researcher", label: "Kid", status: "running", model: "anthropic/claude-opus-4-5-20260501-super-long-model-name", thinking: "high", turnCount: 4, toolCount: 7, durationMs: 20_000 }],
+		};
+
+		const wide = buildWidgetLines([parent, child], theme, 200, true).join("\n");
+		assert.match(wide, /researcher \(anthropic\/claude-opus-4-5-20260501-super-long-model-name · thinking high\) · active · ⟳ 4/, `a wide row keeps the badge:\n${wide}`);
+		assert.match(wide, /^ {4}7 tool uses$/m, `a lane whose checklist has no tool count keeps the child's:\n${wide}`);
+
+		const narrow = buildWidgetLines([parent, child], theme, 90, true).join("\n");
+		assert.doesNotMatch(narrow, /claude-opus-4-5-20260501/, `a long badge is dropped first:\n${narrow}`);
+		assert.match(narrow, /researcher · active · ⟳ 4/, `the state and facts outlive the badge:\n${narrow}`);
+	});
+
+	it("cuts a long parallel child label before the child's stats", () => {
+		const longName = "review the whole render pipeline for width handling across every surface";
+		const job = {
+			asyncId: "par-long", asyncDir: "/tmp/par-long", mode: "parallel", status: "running", agents: ["reviewer", "scout"], startedAt: 1_000, updatedAt: 100_000,
+			steps: [
+				{ index: 0, agent: "reviewer", label: longName, sessionName: `reviewer: ${longName}`, status: "running", turnCount: 4, toolCount: 7, durationMs: 20_000 },
+				{ index: 1, agent: "scout", status: "running", turnCount: 1, toolCount: 2, durationMs: 5_000 },
+			],
+		};
+		for (const width of [80, 100]) {
+			const row = buildWidgetLines([job], theme, width).find((line) => line.includes("├─"));
+			assert.match(row ?? "", /running · ⟳ 4 · 7 tool uses · 20\.0s/, `${width} cols:\n${buildWidgetLines([job], theme, width).join("\n")}`);
+		}
+	});
+
+	it("states a job's model, turns and tool uses once, on its only child row", () => {
+		const job = {
+			asyncId: "run-once", asyncDir: "/tmp/once", status: "failed", mode: "single", agents: ["reviewer"], stepsTotal: 1,
+			startedAt: 1_000, updatedAt: 10_000, turnCount: 3, toolCount: 4,
+			steps: [{ index: 0, agent: "reviewer", status: "failed", model: "openai/gpt-5.5", thinking: "high", turnCount: 3, toolCount: 4, durationMs: 9_000, error: "boom" }],
+		};
+		const text = buildWidgetLines([job], theme, 160).join("\n");
+		assert.match(text, /Step 1\/1: reviewer \(openai\/gpt-5\.5 · thinking high\)/, `the child row carries the model:\n${text}`);
+		assert.equal(text.match(/gpt-5\.5/g)?.length, 1, `the model is stated once:\n${text}`);
+		assert.equal(text.match(/⟳ 3/g)?.length, 1, `the turn count is stated once:\n${text}`);
+		assert.equal(text.match(/4 tool uses/g)?.length, 1, `the tool count is stated once:\n${text}`);
+	});
+
+	it("sums a job row's turns across lanes and states none when a lane's count is unknown", () => {
+		const lane = (index: number, turns: number | undefined) => ({ index, agent: "reviewer", status: "running", description: `Slice ${index + 1}`, turnCount: turns, toolCount: 14, durationMs: 18_000 });
+		const job = (turns: Array<number | undefined>) => ({
+			asyncId: "run-sum", asyncDir: "/tmp/sum", status: "running", mode: "parallel", agents: ["reviewer", "reviewer", "reviewer"],
+			activeParallelGroup: true, runningSteps: 3, completedSteps: 0, stepsTotal: 3, startedAt: 82_000, updatedAt: 100_000,
+			// The runner publishes the busiest child's turns, never a total.
+			turnCount: 5, toolCount: 42, steps: turns.map((count, index) => lane(index, count)),
+		});
+
+		const summed = buildWidgetLines([job([5, 4, 3])], theme, 140).join("\n");
+		assert.match(summed, /⟳ 12 · 42 tool uses/, `the row states the lane totals:\n${summed}`);
+		assert.doesNotMatch(summed, /⟳ 5 · 42 tool uses/, `the runner's max is not presented as a total:\n${summed}`);
+
+		const unknown = buildWidgetLines([job([5, undefined, 3])], theme, 140).join("\n");
+		assert.doesNotMatch(unknown.split("\n")[1] ?? "", /⟳/, `an unknown lane suppresses the row's turn count:\n${unknown}`);
+	});
+
+	it("states no job turn total while a chain's parallel group runs, since the job holds only that group's steps", () => {
+		// Chain: step 1 took 5 turns and 7 tool uses; the active group's three lanes are at 2 turns and 3 tool uses each.
+		const lane = (index: number) => ({ index, agent: "worker", status: "running", turnCount: 2, toolCount: 3, durationMs: 9_000 });
+		const job = {
+			asyncId: "run-group", asyncDir: "/tmp/group", status: "running", mode: "chain", agents: ["worker", "worker", "worker"], chainStepCount: 2, currentStep: 1,
+			parallelGroups: [{ start: 1, count: 3, stepIndex: 1 }], hasParallelGroups: true, activeParallelGroup: true, stepsTotal: 3, runningSteps: 3, completedSteps: 0,
+			startedAt: 1_000, updatedAt: 100_000, turnCount: 5, toolCount: 16, totalTokens: { input: 1, output: 1, total: 40_000 }, steps: [lane(1), lane(2), lane(3)],
+		};
+		const other = { asyncId: "run-other", asyncDir: "/tmp/other", status: "running", mode: "single", agents: ["w"], startedAt: 1, updatedAt: 100_000, steps: [{ index: 0, agent: "w", status: "running" }] };
+		for (const jobs of [[job], [job, other]]) {
+			const lines = buildWidgetLines(jobs, theme, 140);
+			const row = lines.find((line) => /chain · step 2\/2/.test(line)) ?? "";
+			assert.match(row, /16 tool uses · 40k token/, `the job row keeps its run-wide stats:\n${lines.join("\n")}`);
+			assert.doesNotMatch(row, /⟳/, `the group's slice is not presented as the chain's turn total:\n${lines.join("\n")}`);
+		}
+	});
+
+	it("states a lane's turns as a sum of its agents, not the busiest one", () => {
+		const parent = {
+			asyncId: "wf-turns", asyncDir: "/tmp/wf-turns", mode: "workflow", status: "running", description: "turns", startedAt: 1_000, updatedAt: 100_000,
+			steps: [{ index: 0, workflowKey: "fan", agent: "fanner", label: "Fan out", status: "running", runId: "run-fan-turns" }],
+		};
+		const child = {
+			asyncId: "run-fan-turns", asyncDir: "/tmp/fan-turns", parentWorkflowRunId: "wf-turns", workflowKey: "fan", mode: "parallel", agents: ["a", "b", "c"], status: "running",
+			startedAt: 70_000, updatedAt: 100_000, toolCount: 42, totalTokens: { input: 1, output: 1, total: 9_000 },
+			// The runner publishes the busiest child's turns, never a total.
+			turnCount: 5,
+			steps: [0, 1, 2].map((index) => ({ index, agent: "abc"[index], status: "running", description: `Slice ${index + 1}`, turnCount: 5 - index, toolCount: 14, durationMs: 18_000 })),
+		};
+		const text = buildWidgetLines([parent, child], theme, 160, true).join("\n");
+		assert.match(text, /⟳ 12 · 42 tool uses · 9\.0k token/, `the lane's turns are its agents' total:\n${text}`);
+	});
+
+	it("keeps a parallel row's model when only its trailing text is long", () => {
+		const longTask = "Investigate every consumer of the checkout summary endpoint and report which callers pass a cart id the service cannot resolve";
+		const step = (index: number) => ({ index, agent: "scout", status: "running", description: longTask, model: "openai/gpt-5.6", thinking: "medium", turnCount: 4, toolCount: 5, durationMs: 20_000, currentTool: "grep" });
+		const job = {
+			asyncId: "run-wide", asyncDir: "/tmp/wide", status: "running", mode: "parallel", agents: ["scout", "scout", "scout"],
+			activeParallelGroup: true, runningSteps: 3, completedSteps: 0, stepsTotal: 3, startedAt: 80_000, updatedAt: 100_000,
+			steps: [step(0), step(1), step(2)],
+		};
+		const text = buildWidgetLines([job], theme, 200).join("\n");
+		assert.match(text, /Agent 1\/3: .*\(openai\/gpt-5\.6 · thinking medium\) · running/, `the badge survives a long task:\n${text}`);
+	});
+
+	it("states a workflow's own summed turns even when a lane never reported one", () => {
+		const workflow = {
+			asyncId: "wf-sum", asyncDir: "/tmp/wf-sum", mode: "workflow", status: "running", description: "sum", startedAt: 1_000, updatedAt: 100_000,
+			// A workflow publishes the sum of its steps, not the busiest one.
+			turnCount: 12, toolCount: 21,
+			steps: [
+				{ index: 0, workflowKey: "a", agent: "scout", label: "A", status: "complete", turnCount: 5, toolCount: 7, durationMs: 1_000 },
+				{ index: 1, workflowKey: "b", agent: "scout", label: "B", status: "running", turnCount: 7, toolCount: 14, durationMs: 2_000 },
+				// Failed before its first turn, so it carries no count at all.
+				{ index: 2, workflowKey: "c", agent: "scout", label: "C", status: "failed" },
+			],
+		};
+		const expanded = buildWidgetLines([workflow], theme, 160, true).join("\n");
+		assert.match(expanded, /⟳ 12/, `the card states the workflow's own total:\n${expanded}`);
+
+		const compact = buildWidgetLines([workflow], theme, 160).join("\n");
+		assert.match(compact, /⟳ 12/, `the compact card states it too:\n${compact}`);
+	});
+
+	it("states a chat total's turn count as the sum of its rows", async () => {
+		const { renderSubagentResult } = await import("../../src/tui/render.ts") as {
+			renderSubagentResult: (result: unknown, options: { expanded: boolean }, widgetTheme: typeof theme) => { render(width: number): string[] };
+		};
+		const usage = { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 4 };
+		const result = {
+			content: [],
+			details: {
+				mode: "parallel", context: "fresh",
+				results: [
+					{ index: 0, agent: "reviewer", task: "One", context: "fresh", exitCode: 0, usage, progress: { index: 0, agent: "reviewer", task: "One", status: "running", toolCount: 3, tokens: 900, durationMs: 1_000, turnCount: 4, recentTools: [], recentOutput: [] } },
+					{ index: 1, agent: "reviewer", task: "Two", context: "fresh", exitCode: 0, usage },
+				],
+			},
+		};
+
+		const rows = renderSubagentResult(result, { expanded: true }, theme).render(200);
+		assert.match(rows[0] ?? "", /⟳ 8/, `the header sums its children:\n${rows.join("\n")}`);
 	});
 
 	it("keeps an external runner, each stage's duration and the workflow's tokens", () => {
@@ -1653,8 +1906,26 @@ describe("subagent async widget rendering", () => {
 		const lines = buildWidgetLines([workflow], theme, 200, true);
 		const text = lines.join("\n");
 		assert.match(lines[1] ?? "", /77M token/, `the workflow's tokens stay on its stats line:\n${text}`);
-		assert.match(text, /^ {4}external-cli · 4 turns · 42\.0s$/m, `the external runner and its own elapsed time:\n${text}`);
+		assert.match(text, /^ {4}external-cli · 42\.0s$/m, `the external runner and its own elapsed time:\n${text}`);
+		assert.match(text, /[├└]─ ext .*⟳ 4/, `the lane row states the turn count its evidence line no longer repeats:\n${text}`);
 		assert.match(text, /alpha\.check · reviewer · failed · 5 tool uses · 13\.0s/, `each unfinished stage keeps its own duration:\n${text}`);
+	});
+
+	it("keeps each stage's context chip on its own stage row", () => {
+		const workflow = {
+			asyncId: "wf-ctx", asyncDir: "/tmp/wf-ctx", mode: "workflow", status: "running", description: "mixed context", startedAt: 1_000, updatedAt: 100_000,
+			preflight: { version: 1, coverage: "complete", lanes: [{ key: "alpha" }] },
+			steps: [
+				{ index: 0, workflowKey: "alpha.writer", agent: "worker", label: "Write", status: "complete", context: "fresh", durationMs: 7_000, error: "left a stub" },
+				{ index: 1, workflowKey: "alpha.check", agent: "reviewer", label: "Check", status: "running", context: "fork", durationMs: 13_000 },
+			],
+		};
+		const text = buildWidgetLines([workflow], theme, 200, true).join("\n");
+		// Canonical order puts the context badge after the identity, and the stage's detail line does not repeat it.
+		assert.match(text, /alpha\.writer · worker \[fresh\] · complete/, text);
+		assert.match(text, /alpha\.check · reviewer \[fork\] · active/, text);
+		const check = text.slice(text.indexOf("alpha.check"));
+		assert.equal((check.split("\n").slice(0, 3).join("\n").match(/\[fork\]/g) ?? []).length, 1, check);
 	});
 
 	it("keeps what a finished lane still has to say: its error, an open gate or warning, a blocked acceptance", () => {
@@ -1779,7 +2050,7 @@ describe("subagent async widget rendering", () => {
 			steps: keys.map((key, index) => ({ index, workflowKey: key, agent: "worker", label: `Implement ${key}`, status: index < 14 ? "complete" : "running" })) };
 
 		const expanded = buildWidgetLines([workflow], theme, 160, true);
-		assert.match(expanded[1] ?? "", /id: wf · 14\/15 done · 1 active/, expanded.join("\n"));
+		assert.match(expanded[1] ?? "", /^\s+\S+ 14\/15 done · 1 active/, expanded.join("\n"));
 		// One row per lane: the active lane leads, the newest done lanes follow, older history folds.
 		assert.match(expanded.join("\n"), /… 10 earlier done\n[\s\S]*s11 ✓ worker · Implement s11/);
 		assert.match(expanded.join("\n"), /s14 ✓ worker · Implement s14/);
@@ -2129,8 +2400,8 @@ describe("subagent async widget rendering", () => {
 		], theme, 180);
 
 		const text = lines.join("\n");
-		assert.match(text, /reviewer · running \(openai-codex\/gpt-5\.5 · thinking high\)/);
-		assert.match(text, /scout · running \(anthropic\/claude-haiku-4-5 · thinking low\)/);
+		assert.match(text, /reviewer \(openai-codex\/gpt-5\.5 · thinking high\) · running/);
+		assert.match(text, /scout \(anthropic\/claude-haiku-4-5 · thinking low\) · running/);
 		assert.doesNotMatch(text, /gpt-5\.5:high/);
 	});
 

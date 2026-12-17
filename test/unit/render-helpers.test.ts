@@ -270,6 +270,14 @@ function singleCard(running: ReturnType<typeof runningResult>, expanded: boolean
 	} as never, { expanded }, renderTheme as never), mapText);
 }
 
+test("a foreground card pairs the dispatched model with the reply's thinking level", () => {
+	const running = runningResult("worker", { thinking: "low", progressThinking: "high" });
+	const routed = { ...running, model: "router/auto:low", progress: { ...running.progress, model: "provider/physical" } };
+	for (const expanded of [false, true]) {
+		assert.match(singleCard(routed, expanded, theme), /provider\/physical · thinking high/);
+	}
+});
+
 test("a running single card glyph takes the thinking color of its child's recorded level", () => {
 	const cases: Array<[string, ReturnType<typeof runningResult>, string]> = [
 		["level recorded on the result", runningResult("reviewer", { thinking: "low" }), "thinking:low"],
@@ -633,7 +641,13 @@ test("collapsed async workflow widgets render compact lane rows while expanded w
 			{ index: 1, agent: "scout", status: "running" },
 		],
 	} as AsyncJobState], theme, 240).join("\n");
-	assert.match(generic, /id: workflow · 0\/2 done · 2 active/);
+	// The header already names an undescribed workflow by its id, so the stats don't repeat it.
+	assert.match(generic, /async workflow: workflow ─ background\n\s+0\/2 done · 2 active/);
+	assert.doesNotMatch(generic, /id: workflow/);
+	// A redacted description is not a usable label either, so the header falls back to the id.
+	const redacted = buildWidgetLines([{ asyncId: "workflow-redacted", asyncDir: "/tmp/workflow-redacted", status: "running", mode: "workflow", description: "[prompt redacted]", steps: [{ index: 0, agent: "reviewer", status: "running" }] } as AsyncJobState], theme, 240).join("\n");
+	assert.match(redacted, /async workflow: workflow ─ background/);
+	assert.doesNotMatch(redacted, /id: workflow/);
 	assert.match(generic, /step-1 · reviewer · active · reviewer/);
 	assert.match(generic, /step-2 · scout · active · scout/);
 });
