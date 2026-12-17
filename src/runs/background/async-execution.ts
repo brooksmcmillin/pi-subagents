@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as nodeModule from "node:module";
+import * as hostSdk from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { ParentProviderRegistry } from "../shared/child-session.ts";
 import { agentRunDescription, discoverAgents, formatUnknownAgentError, unknownAgentDiagnosticContext, type AgentConfig, type UnknownAgentDiagnosticContext } from "../../agents/agents.ts";
@@ -21,7 +22,7 @@ import { applyWatchdogLaunchRules, sendRuleViolationWarning } from "../../watchd
 import { buildChainInstructions, getStepAgents, isDynamicParallelStep, isParallelStep, resolveExistingReadInstructionPaths, resolveExistingReadPaths, writeInitialProgressFile, type ChainStep, type SequentialStep, type StepOverrides } from "../../shared/settings.ts";
 import { isDynamicRunnerGroup, isParallelGroup, type RunnerStep } from "../shared/parallel-utils.ts";
 import type { ContextMode } from "../shared/context-mode.ts";
-import { PI_CODING_AGENT_PACKAGE, resolveBunPiExecutable, resolveHostPiPackageRoot } from "../shared/pi-spawn.ts";
+import { PI_CODING_AGENT_PACKAGE, resolveStandalonePiExecutable, resolveHostPiPackageRoot } from "../shared/pi-spawn.ts";
 import { JITI_ALIAS_ENV, resolveHostPeerAliases } from "./runner-aliases.ts";
 import { preflightLaunchCwd } from "../shared/launch-cwd.ts";
 import { resolveNodeExecutable } from "../../shared/node-executable.ts";
@@ -51,6 +52,7 @@ import {
 	type PlacementMachineReference,
 	type JsonSchemaObject,
 	type MaxOutputConfig,
+	type NestedChildScope,
 	type NestedRouteInfo,
 	type ResolvedControlConfig,
 	type ResolvedToolBudget,
@@ -331,6 +333,8 @@ interface AsyncSingleParams {
 	controlIntercomTarget?: string;
 	childIntercomTarget?: (agent: string, index: number) => string | undefined;
 	nestedRoute?: NestedRouteInfo;
+	/** A revival's source scopes: the revived child still owns the children recorded there. */
+	revivedNestedScopes?: NestedChildScope[];
 	acceptance?: AcceptanceInput;
 	timeoutMs?: number;
 	absoluteDeadlineAt?: number;
@@ -441,7 +445,7 @@ export function formatAsyncStartedMessage(headline: string, interactive: boolean
 
 /** Check whether detached async execution has a supported runtime. */
 export function isAsyncAvailable(): boolean {
-	return resolveBunPiExecutable() !== undefined || supportsNativeRunner(resolveNodeExecutable()) || jitiCliPath !== undefined;
+	return resolveStandalonePiExecutable({ hostSdk }) !== undefined || supportsNativeRunner(resolveNodeExecutable()) || jitiCliPath !== undefined;
 }
 
 export function resolveAsyncRunnerLogPaths(cfg: object): { stdoutPath: string; stderrPath: string } | undefined {
@@ -686,6 +690,8 @@ interface SpawnRunnerResult {
 	error?: string;
 	terminationObserved?: boolean;
 	startupDidNotProceed?: boolean;
+	/** The error is the call's own cwd failing its preflight, not a runner that could not start. */
+	inputRefused?: boolean;
 }
 
 function isStaleExtensionContextError(error: unknown): boolean {
@@ -703,7 +709,7 @@ export function emitProcessTerminalEvent(ctx: AsyncExecutionContext, proof: unkn
 
 function spawnRunner(cfg: object, suffix: string, cwd: string, initialStatus: Omit<AsyncStatus, "pid" | "processTerminal">, initialStatusPath: string, launchParentSessionId: string | undefined, onProcessTerminal?: (proof: unknown) => void, onBeforeProceed?: (runnerProcessInstanceId: string) => void, requestedCwd = cwd): SpawnRunnerResult | Promise<SpawnRunnerResult> {
 	const cwdError = preflightLaunchCwd(requestedCwd, cwd);
-	if (cwdError) return { error: cwdError };
+	if (cwdError) return { error: cwdError, inputRefused: true };
 	if (launchParentSessionId !== undefined && (!launchParentSessionId || launchParentSessionId.trim() !== launchParentSessionId)) {
 		return { error: "Background runner parent session identity is invalid." };
 	}
@@ -714,11 +720,11 @@ function spawnRunner(cfg: object, suffix: string, cwd: string, initialStatus: Om
 		: (isDynamicRunnerGroup(step) ? step.parallel.parentSessionId : step.parentSessionId) !== launchParentSessionId);
 	if (inconsistentParent) return { error: "Background runner steps have inconsistent parent session identities." };
 
-	// The compiled host exposes its SDK only through Pi's extension loader.
-	const binaryHost = resolveBunPiExecutable();
+	// A standalone host exposes its SDK only through Pi's extension loader.
+	const binaryHost = resolveStandalonePiExecutable({ hostSdk });
 	if (!binaryHost && "error" in piPackageSelection) throw piPackageSelection.error;
-	const nodeExecutable = resolveNodeExecutable();
-	const nativeRunnerSupported = supportsNativeRunner(nodeExecutable);
+	const command = binaryHost ?? resolveNodeExecutable();
+	const nativeRunnerSupported = !binaryHost && supportsNativeRunner(command);
 	const runner = asyncRunnerSourcePath();
 	const runnerIsJavaScript = path.extname(runner) === ".js";
 	const bootstrap = resolveRuntimeModulePath(path.dirname(runner), "binary-bootstrap");
@@ -729,6 +735,11 @@ function spawnRunner(cfg: object, suffix: string, cwd: string, initialStatus: Om
 			: "Background runner requires enabled native TypeScript with synchronous module hooks, or installed upstream jiti for TypeScript execution." };
 	}
 	if (!binaryHost && !piPackageRoot) {
+		// Loaded after an upgrade deleted the install Pi started from: no root resolves, and only a restart finds the new one.
+		const started = process.argv[1];
+		if (started && !fs.existsSync(started)) {
+			return { error: `Background children require the host npm package (${PI_CODING_AGENT_PACKAGE}), but ${started}, which Pi started from, no longer exists (was Pi upgraded or removed while it was running?); restart Pi.` };
+		}
 		return { error: `Background children require a supported standalone Pi host or the installed npm package (${PI_CODING_AGENT_PACKAGE}); neither is available.` };
 	}
 	// The root is resolved once at load, so an upgrade that removes it mid-session must not read as missing peers.
@@ -755,7 +766,6 @@ function spawnRunner(cfg: object, suffix: string, cwd: string, initialStatus: Om
 	const bootId = launcher ? undefined : currentBootId();
 	const launchConfig = { ...cfg, runnerProcessInstanceId, ...(launchBarrierToken ? { launchBarrierToken } : {}), ...(bootId ? { bootId } : {}) };
 	writePrivateAtomicJson(cfgPath, launchConfig);
-	const command = binaryHost ?? nodeExecutable;
 	const launchForStartup = launchConfig as typeof launchConfig & { asyncDir?: unknown; id?: unknown; sessionId?: unknown; completionOwnerId?: unknown; revivalLease?: unknown };
 	const launchAsyncDir = typeof launchForStartup.asyncDir === "string" ? launchForStartup.asyncDir : undefined;
 	const launchRunId = typeof launchForStartup.id === "string" ? launchForStartup.id : suffix;
@@ -1013,6 +1023,11 @@ function formatAsyncStartError(mode: SubagentRunMode, message: string): AsyncExe
 		isError: true,
 		details: { mode, results: [] },
 	};
+}
+
+/** A single launch that passed its checks but whose runner could not be started, unlike a refused call. */
+function formatAsyncLaunchFailure(message: string): AsyncExecutionResult {
+	return { content: [{ type: "text", text: message }], isError: true, details: { mode: "single", results: [], startFailed: true } };
 }
 
 class AsyncStartValidationError extends Error {}
@@ -1993,6 +2008,7 @@ export function executeAsyncSingle(
 
 	const inheritedNestedRoute = inheritedNestedRouteOf(ctx.childRuntime);
 	const nestedAddress = inheritedNestedRoute ? inheritedNestedParentAddressOf(ctx.childRuntime) : undefined;
+	const childNestedRoute = nestedRoute ?? inheritedNestedRoute;
 	const asyncDir = inheritedNestedRoute
 		? path.join(TEMP_ROOT_DIR, "nested-subagent-runs", inheritedNestedRoute.rootRunId, id)
 		: path.join(DIRS.async, id);
@@ -2003,11 +2019,7 @@ export function executeAsyncSingle(
 		writeRunFanoutBudgetDescriptor(asyncDir, runFanoutBudget);
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
-		return {
-			content: [{ type: "text", text: `Failed to create async run directory '${asyncDir}': ${message}` }],
-			isError: true,
-			details: { mode: "single" as const, results: [] },
-		};
+		return formatAsyncLaunchFailure(`Failed to create async run directory '${asyncDir}': ${message}`);
 	}
 
 	const effectiveOutput = normalizeSingleOutputOverride(params.output, agentConfig.output);
@@ -2195,7 +2207,8 @@ export function executeAsyncSingle(
 		...(sessionFile ? { sessionFile } : {}),
 		cwd: runnerCwd,
 		...(selectedModel ? { model: selectedModel } : {}),
-		...(params.fast ?? recoveryAgentConfig.fast ? { fast: params.fast ?? recoveryAgentConfig.fast } : {}),
+		// An explicit `false` is kept too, so a later resume without `fast` does not fall back to the agent's Fast.
+		...((params.fast ?? recoveryAgentConfig.fast) !== undefined ? { fast: params.fast ?? recoveryAgentConfig.fast } : {}),
 		...(recoveryAgentConfig.modelProvider ? { modelProvider: recoveryAgentConfig.modelProvider } : {}),
 		...(modelOrigin === "inherited" ? { modelOverrideFromParent: true } : {}),
 		modelOrigin,
@@ -2237,12 +2250,13 @@ export function executeAsyncSingle(
 		...(artifactsDir ? { artifactsDir } : {}),
 		artifactConfig,
 		...(capabilityCeiling ? { capabilityCeiling } : {}),
+		...(childNestedRoute ? { nestedChildScopes: [{ route: childNestedRoute, parentRunId: id }, ...params.revivedNestedScopes ?? []] } : {}),
 	};
 	if (!externalRunner) {
 		try {
 			writePrivateAtomicJson(recoveryDescriptorPath(path.dirname(asyncDir), id), recoveryDescriptor);
 		} catch (error) {
-			return formatAsyncStartError("single", `Failed to persist async recovery descriptor for '${id}': ${error instanceof Error ? error.message : String(error)}`);
+			return formatAsyncLaunchFailure(`Failed to persist async recovery descriptor for '${id}': ${error instanceof Error ? error.message : String(error)}`);
 		}
 	}
 	let spawnResultOrPromise: SpawnRunnerResult | Promise<SpawnRunnerResult> = {};
@@ -2305,6 +2319,7 @@ export function executeAsyncSingle(
 						...(!externalRunner && sessionFile ? { sessionFile } : {}),
 						// A resume restores this child's own saved session; only that lets a placed pane reopen an existing file.
 						...(!externalRunner && sessionFile && params.revivalLease?.sessionFile === sessionFile ? { restoresOwnSession: true } : {}),
+						...(params.revivedNestedScopes?.length ? { revivedNestedScopes: params.revivedNestedScopes } : {}),
 						maxSubagentDepth: resolveChildMaxSubagentDepth(maxSubagentDepth, agentConfig.maxSubagentDepth),
 						...(params.agentContract ? { agentContract: params.agentContract } : {}),
 						definitionDigest,
@@ -2364,7 +2379,7 @@ export function executeAsyncSingle(
 				...(params.workflowKey ? { workflowKey: params.workflowKey } : {}),
 				...(lane ? { lane } : {}),
 				...(params.revivalLease ? { revivalLease: params.revivalLease } : {}),
-				nestedRoute: nestedRoute ?? inheritedNestedRoute,
+				nestedRoute: childNestedRoute,
 				...(launcher ? { launcher } : {}),
 				nestedSelf: inheritedNestedRoute && nestedAddress ? {
 					parentRunId: nestedAddress.parentRunId,
@@ -2401,7 +2416,7 @@ export function executeAsyncSingle(
 	} catch (error) {
 		params.activeAsyncCapacity?.rollback();
 		const message = error instanceof Error ? error.message : String(error);
-		return formatAsyncStartError("single", `Failed to start async run '${id}': ${message}`);
+		return formatAsyncLaunchFailure(`Failed to start async run '${id}': ${message}`);
 	}
 	const finishSpawnResult = (spawnResult: SpawnRunnerResult): AsyncExecutionResult => {
 	if (spawnResult.error) {
@@ -2410,11 +2425,12 @@ export function executeAsyncSingle(
 		}
 		else if (!spawnResult.pid || !spawnResult.runnerProcessInstanceId) params.activeAsyncCapacity?.rollback();
 		else params.activeAsyncCapacity?.markStarted(spawnResult.runnerProcessInstanceId);
-		return formatAsyncStartError("single", `Failed to start async run '${id}': ${spawnResult.error}`);
+		const message = `Failed to start async run '${id}': ${spawnResult.error}`;
+		return spawnResult.inputRefused ? formatAsyncStartError("single", message) : formatAsyncLaunchFailure(message);
 	}
 	if (!spawnResult.pid || !spawnResult.runnerProcessInstanceId) {
 		params.activeAsyncCapacity?.rollback();
-		return formatAsyncStartError("single", `Failed to start async run '${id}': runner identity unavailable`);
+		return formatAsyncLaunchFailure(`Failed to start async run '${id}': runner identity unavailable`);
 	}
 	if (spawnResult.pid) {
 		if (inheritedNestedRoute && nestedAddress) {

@@ -4,12 +4,12 @@ import * as path from "node:path";
 import { performance } from "node:perf_hooks";
 import { pathToFileURL } from "node:url";
 import { installRunnerHttpDispatcher } from "./runner-http-dispatcher.ts";
-import { writeAtomicJson } from "../../shared/atomic-json.ts";
+import { createAtomicJsonWriter, writeAtomicJson } from "../../shared/atomic-json.ts";
 import { extractReportedProgress } from "../../shared/reported-progress.ts";
 import { withResultRunLease, writeAsyncResultFile, writePendingAsyncResultFile } from "./result-files.ts";
 import { createFileCoalescer } from "../../shared/file-coalescer.ts";
 import { createCapacityResilientJsonWriter } from "../../shared/capacity-resilient-json.ts";
-import { isStorageCapacityError } from "../../shared/file-system-retry.ts";
+import { isRetryableFileSystemError, isStorageCapacityError } from "../../shared/file-system-retry.ts";
 import { updateActiveRunIndex } from "./active-run-index.ts";
 import { createChildTranscriptWriter, type ChildTranscriptWriter } from "../../shared/child-transcript.ts";
 import { closeSteerInbox, closeStopInbox, consumeInterruptRequest, consumeSteerRequests, consumeStopRequestPayloads, deliverInterruptRequest, deliverStopRequest, deliverTimeoutRequest, watchAsyncControlInbox, type SteerRequest, type StopRequest } from "./control-channel.ts";
@@ -132,7 +132,7 @@ import {
 	WORKTREE_AGENT_CWD_PLACEHOLDER,
 	type WorktreeSetup,
 } from "../shared/worktree.ts";
-import { findModelInfo, qualifyModelWithProvider, resolveEffectiveThinking } from "../../shared/model-info.ts";
+import { findModelInfo, qualifyModelWithProvider, resolveEffectiveThinking, THINKING_LEVELS } from "../../shared/model-info.ts";
 import { assertThinkingWithinCeiling } from "../../shared/thinking-ceiling.ts";
 import { resolveLaunchBinding } from "../../shared/launch-contract.ts";
 import { writeInitialProgressFile } from "../../shared/settings.ts";
@@ -1903,6 +1903,9 @@ async function runSingleStepWithTimeout(
 	}
 }
 
+const STATUS_LOCK_DRAIN_WINDOW_MS = 60_000;
+const writeAtomicJsonWithoutLockWaits = createAtomicJsonWriter({ retryRenameErrors: false });
+
 export async function runSubagent(
 	config: SubagentRunConfig,
 	childSessions: ChildSessionFactory,
@@ -2137,8 +2140,17 @@ export async function runSubagent(
 	// The paused and final results replace each other under one run id; the lease keeps a consumer
 	// of the older one from retiring the newer one. A lease timeout fails the publication.
 	const publishRunResult = (filePath: string, write: () => void): void => withResultRunLease(path.dirname(filePath), id, write);
+	let deferStatusLocks = false;
+	let statusLockDrainDeadline: number | undefined;
 	const runPersistence = createCapacityResilientJsonWriter({
 		keepAlive: true,
+		shouldDefer: (error, filePath) => isStorageCapacityError(error) || (
+			deferStatusLocks && filePath === statusPath && isRetryableFileSystemError(error)
+			&& (statusLockDrainDeadline === undefined || performance.now() < statusLockDrainDeadline)
+		),
+		retryWrite: (filePath, payload) => filePath === statusPath
+			? writeAtomicJsonWithoutLockWaits(filePath, payload)
+			: writeAtomicJson(filePath, payload),
 		onSuccess: (filePath, payload) => {
 			if (filePath === statusPath) queueActiveRunIndex(payload as AsyncStatus);
 			if (filePath === resultPath && finalResultPublication) {
@@ -2158,6 +2170,7 @@ export async function runSubagent(
 		console.error(`Failed to prepare async run storage '${asyncDir}' while storage is full:`, error);
 	}
 	runPersistence.write(statusPath, { ...statusPayload });
+	deferStatusLocks = true;
 
 	let pendingParallelUsageCost: CostSummary = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
 	const currentUsageTotals = (): CostSummary => {
@@ -2771,6 +2784,10 @@ export async function runSubagent(
 		.filter((active) => !active.attentionEmitted && shouldEmitOpenToolAttention({ config: controlConfig, currentTool: active.tool, currentToolStartedAt: active.startedAt, now }))
 		.sort((left, right) => left.startedAt - right.startedAt)[0];
 	const supervisorAttentionSteps = new Map<number, ActivityState | undefined>();
+	// What raised a step's needs_attention, so the state clears once that condition no longer holds.
+	// Only the long-open tool notice is tracked: its condition is exact (every noticed call has closed).
+	// A step has an entry only while open-tool notices are its sole cause; any other cause deletes it.
+	const stepAttentionCauses = new Map<number, Set<string>>();
 	const mutatingFailureWindowMs = 5 * 60_000;
 	const appendControlEvent = (rawEvent: ReturnType<typeof buildControlEvent>) => {
 		if (!controlConfig.enabled) return;
@@ -2818,12 +2835,21 @@ export async function runSubagent(
 		currentActivityState = nextRunState;
 		setOptionalProperty(statusPayload, "activityState", nextRunState);
 	};
+	const attentionCauseCleared = (flatIndex: number): boolean => {
+		const toolKeys = stepAttentionCauses.get(flatIndex);
+		if (!toolKeys) return false;
+		const open = activeToolCalls[flatIndex];
+		return ![...toolKeys].some((key) => open?.has(key));
+	};
 	const maybeEmitOpenToolAttention = (flatIndex: number, now: number): boolean => {
 		const step = statusPayload.steps[flatIndex];
 		if (!step || step.status !== "running") return false;
 		const target = openToolAttentionTarget(flatIndex, now);
 		if (!target) return false;
 		target.attentionEmitted = true;
+		const toolKeys = stepAttentionCauses.get(flatIndex);
+		if (toolKeys) toolKeys.add(target.key);
+		else if (step.activityState !== "needs_attention") stepAttentionCauses.set(flatIndex, new Set([target.key]));
 		// Keep this attention when a concurrent supervisor request ends and restores its saved state.
 		if (supervisorAttentionSteps.has(flatIndex)) supervisorAttentionSteps.set(flatIndex, "needs_attention");
 		const previous = step.activityState;
@@ -2915,6 +2941,7 @@ export async function runSubagent(
 	const markSteeringAttention = (index: number): void => {
 		const step = statusPayload.steps[index];
 		if (step) step.activityState = "needs_attention";
+		stepAttentionCauses.delete(index);
 		statusPayload.activityState = "needs_attention";
 	};
 	const emitSteeringEvent = (type: string, request: SteerRequest, index?: number, extra: Record<string, unknown> = {}): void => {
@@ -3060,6 +3087,7 @@ export async function runSubagent(
 		if (!step) return;
 		setOptionalProperty(step, "model", model);
 		setOptionalProperty(step, "launchModel", undefined);
+		setOptionalProperty(step, "launchThinking", undefined);
 		setOptionalProperty(step, "thinking", thinking);
 		setOptionalProperty(step, "contextLimit", contextLimit);
 		statusPayload.lastUpdate = now;
@@ -3094,7 +3122,7 @@ export async function runSubagent(
 		// Keep the model the child was observed running on; a host extension can switch it
 		// after launch, and singleResult.model only names the launch candidate.
 		setOptionalProperty(step, "model", step.model ?? singleResult.model);
-		setOptionalProperty(step, "thinking", resolveEffectiveThinking(singleResult.model, step.thinking));
+		if (step.launchThinking === undefined) setOptionalProperty(step, "thinking", resolveEffectiveThinking(singleResult.model, step.thinking));
 		setOptionalProperty(step, "requestedModel", singleResult.requestedModel);
 		setOptionalProperty(step, "contextOverflow", singleResult.contextOverflow);
 		setOptionalProperty(step, "totalCost", singleResult.totalCost);
@@ -3178,6 +3206,8 @@ export async function runSubagent(
 			if (typeof startedCallId === "string" && startedCallId) pendingToolResultsByCallId[flatIndex]!.set(startedCallId, pending);
 			statusPayload.toolCount = (statusPayload.toolCount ?? 0) + 1;
 			syncTopLevelCurrentTool();
+			// Waiting for a reply keeps attention after the long-open tool closes.
+			if (controlConfig.enabled && blocksSupervisor) stepAttentionCauses.delete(flatIndex);
 			if (controlConfig.enabled && blocksSupervisor && step.activityState !== "needs_attention") {
 				const previous = step.activityState;
 				step.activityState = "needs_attention";
@@ -3252,7 +3282,10 @@ export async function runSubagent(
 					error: resultText.split("\n").find((line) => line.trim())?.trim().slice(0, 180) ?? "mutating tool failed",
 					ts: now,
 				}), mutatingFailureWindowMs);
-				if (controlConfig.enabled && shouldEscalateMutatingFailures(state, controlConfig.failedToolAttemptsBeforeAttention) && step.activityState !== "needs_attention") {
+				const escalate = controlConfig.enabled && shouldEscalateMutatingFailures(state, controlConfig.failedToolAttemptsBeforeAttention);
+				// Repeated failures keep attention after the long-open tool closes.
+				if (escalate) stepAttentionCauses.delete(flatIndex);
+				if (escalate && step.activityState !== "needs_attention") {
 					const previous = step.activityState;
 					step.activityState = "needs_attention";
 					statusPayload.activityState = "needs_attention";
@@ -3292,7 +3325,14 @@ export async function runSubagent(
 					step.model = observedModel;
 				}
 			}
-			const { provider, model } = event.message;
+			const { provider, model, thinkingLevel } = event.message;
+			const thinking = THINKING_LEVELS.find((level) => level === thinkingLevel);
+			if (thinking && thinking !== step.thinking) {
+				if (step.launchThinking === undefined) step.launchThinking = step.thinking ?? null;
+				step.thinking = thinking;
+			} else if (!thinking && step.launchThinking !== undefined) {
+				setOptionalProperty(step, "thinking", step.launchThinking ?? undefined);
+			}
 			if (typeof provider === "string" && provider && typeof model === "string" && model) step.resolvedModel = { provider, model };
 			const usage = event.message.usage;
 			if (config.usageBudget) {
@@ -3341,7 +3381,8 @@ export async function runSubagent(
 				lastActivityAt,
 				turnCount: statusStepConfigs[index]?.runner?.type === "external-cli" ? 1 : step.turnCount,
 				currentTool: step.currentTool,
-				thinking: step.thinking,
+				// Attention scales by the launch level, as in foreground runs; `thinking` follows each reply.
+				thinking: step.launchThinking !== undefined ? step.launchThinking ?? undefined : step.thinking,
 				now,
 			}));
 			if (idleState === "needs_attention") {
@@ -3371,6 +3412,7 @@ export async function runSubagent(
 				const previous = step.activityState;
 				step.activityState = "needs_attention";
 				if (previous !== "needs_attention") {
+					stepAttentionCauses.delete(index);
 					appendControlEvent(buildControlEvent(omitUndefinedProperties({
 						from: previous,
 						to: "needs_attention",
@@ -3382,6 +3424,13 @@ export async function runSubagent(
 					})));
 					changed = true;
 				}
+			} else if (step.activityState === "needs_attention" && !supervisorAttentionSteps.has(index) && attentionCauseCleared(index)) {
+				// The long-open tool call that raised attention has closed.
+				// A step already noticed as long-running gets that state back; its notice is not sent again.
+				if (activeLongRunningSteps.has(index)) step.activityState = "active_long_running";
+				else delete step.activityState;
+				stepAttentionCauses.delete(index);
+				changed = true;
 			} else if (maybeEmitOpenToolAttention(index, now)) {
 				changed = true;
 			} else if (maybeEmitActiveLongRunning(index, now)) {
@@ -5178,6 +5227,8 @@ export async function runSubagent(
 	}));
 	// Preserve normal-success disposal ordering, then drain remaining persistence retries.
 	await disposeChildSessions();
+	// Keep retrying locks while work is live, but don't hold a finished runner open indefinitely.
+	statusLockDrainDeadline = performance.now() + STATUS_LOCK_DRAIN_WINDOW_MS;
 	while (runPersistence.pendingCount() + indexPersistence.pendingCount() > 0) {
 		await new Promise((resolve) => setTimeout(resolve, 200));
 	}
