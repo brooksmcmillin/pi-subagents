@@ -13,18 +13,9 @@ git config --local rerere.enabled true
 git config --local merge.conflictStyle zdiff3
 ```
 
-For a conflict or a sync needing fork changes, use a fresh integration branch. From the clone, stop on any failure:
+For a conflict or a sync needing fork changes, run `scripts/prepare-upstream-sync` from the fork root. It checks the remotes, fetches both main branches and prints the fork, upstream and merge-base SHAs. Compare the printed upstream SHA with the intended sync before proceeding. The helper lists overlapping paths and selected review-sensitive upstream files, not a complete risk assessment.
 
-```sh
-git fetch origin main:refs/remotes/origin/main
-git fetch upstream main:refs/remotes/upstream/main
-tip=$(git rev-parse upstream/main)
-short=$(git rev-parse --short=12 "$tip")
-root="$HOME/.worktrees/brooksmcmillin/pi-subagents/sync-$short"
-git worktree add -b "sync/upstream-$short" "$root" origin/main
-cd "$root"
-git merge --no-ff --no-commit "$tip"
-```
+Unless already integrated, it creates `sync/upstream-<12-character SHA>` under `~/.worktrees/brooksmcmillin/pi-subagents/sync-<12-character SHA>` from the pinned fork commit and attempts an uncommitted merge. It never pushes or reuses a branch or directory. Change into the printed worktree and set `tip=$(git rev-parse MERGE_HEAD)` there before committing.
 
 If the merge conflicts, continue in that worktree. Inspect `git status`, `git rerere diff`, `git diff` and `git diff --cached`; review reused resolutions before staging individual files. Use `git merge --abort` there to abandon a pending merge. Inspect both sides from `git merge-base HEAD "$tip"`, especially workflow permissions, publication, dependencies, install scripts, agent instructions and tool declarations. Review before installing or running merged code.
 
@@ -45,7 +36,7 @@ Use [VISION.md](../VISION.md) to judge differences. If upstream now covers a beh
 
 ## Validate and land
 
-With Node 24, run `npm ci --ignore-scripts`, `npm run typecheck`, `npm run lint` and `npm run test:all`. The last runs unit and integration suites, including the focused guidance and budget tests; `npm test` alone omits integration. Check skips and failures. Local checks do not replace the platform and host jobs in [CI](../.github/workflows/test.yml).
+After reviewing the merged code, use Node 24 in the integration root. Run `npm ci --ignore-scripts` and then `scripts/check-upstream-sync`. The check refuses unresolved conflicts, exercises the preparation helper against disposable local repositories, then runs `npm run typecheck`, `npm run lint` and `npm run test:all`. The last runs unit and integration suites, including the focused guidance and budget tests; `npm test` alone omits integration. Check skips and failures. Local checks do not replace the platform and host jobs in [CI](../.github/workflows/test.yml).
 
 Review the staged diff and commit the merge preserving both parents. Push only the integration branch to the fork and target fork `main`. Recheck the original sync PR head for newer commits. Use a merge commit, not squash or rebase. After delivery, fetch fork `main` and verify `git merge-base --is-ancestor "$tip" origin/main` before treating that revision as integrated.
 
