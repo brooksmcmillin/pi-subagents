@@ -6,8 +6,9 @@ import { after, before, describe, it } from "node:test";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, toToolDeclaration, type Message } from "@earendil-works/pi-ai";
 import { createToolSearchExtension, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, createAgentSession, type ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { Value } from "typebox/value";
+import { Type } from "typebox";
 import registerSubagentExtension from "../../src/extension/index.ts";
-import { CHILD_LAUNCH_FACT, coreFronts, forkedReviewer, launchFacts, waitFront, type CoreToolOptions } from "../../src/extension/core-tools.ts";
+import { coreFronts, forkedReviewer, launchFacts, WAIT_FRONT, type CoreToolOptions } from "../../src/extension/core-tools.ts";
 import { flattenSubagentToolOptions } from "../../src/extension/subagent-options.ts";
 import { registerFronts } from "../../src/extension/typed-tools.ts";
 import { resolveDisabledFeatureSurface } from "../../src/shared/disabled-features.ts";
@@ -15,24 +16,16 @@ import { registerWorkflowResource } from "../../src/workflows/workflow-resources
 import type { Details } from "../../src/shared/types.ts";
 import { DIRS } from "../../src/shared/types.ts";
 import { createMockPi } from "../support/mock-pi.ts";
+import { frontsWithRecorder } from "../support/fronts-recorder.ts";
 
 const reply = (details: Partial<Details>, isError = false) => ({ content: [{ type: "text" as const, text: "ok" }], ...(isError ? { isError: true } : {}), details: { mode: "single", results: [], ...details } as Details });
 
 type Execute = (id: string, params: Record<string, unknown>, signal: undefined, onUpdate: undefined, ctx: object) => Promise<{ content: Array<{ text: string }> }>;
 
 /** The core tools on a stand-in Pi; each request they send the executor is recorded instead of run. */
-function coreToolsWithRecorder(options: CoreToolOptions = {}) {
-	const tools = new Map<string, Execute & { prepare?: (args: unknown) => unknown }>();
-	const handlers: Array<(event: Record<string, unknown>) => void> = [];
-	const requests: unknown[] = [];
-	const pi = { on: (_event: string, handler: (event: Record<string, unknown>) => void) => handlers.push(handler), registerTool: (tool: { name: string; execute: Execute; prepareArguments?: (args: unknown) => unknown }) => tools.set(tool.name, Object.assign(tool.execute, { prepare: tool.prepareArguments })) };
-	registerFronts(pi as never, coreFronts(options), {
-		flatten: (params) => flattenSubagentToolOptions(params, options.disabled),
-		run: async (_id, request) => { requests.push(request); return { content: [{ type: "text", text: "ok" }], details: { mode: "management", results: [] } }; },
-	});
-	const fromScript = (name: string, id: string) => { for (const handler of handlers) handler({ toolName: name, toolCallId: id, parentToolCallId: "codemode-call" }); };
-	return { tools, requests, fromScript };
-}
+const coreToolsWithRecorder = (options: CoreToolOptions = {}) => frontsWithRecorder(coreFronts(options), (params) => flattenSubagentToolOptions(params, options.disabled));
+
+const START_LINE = "Retry the same call once; if it fails again, report this error and the run's state to the user, since doing the work another way needs their approval.";
 
 describe("each core tool", () => {
 	it("sends the executor the flat request it stands for", async () => {
@@ -90,18 +83,6 @@ describe("each core tool", () => {
 		assert.deepEqual(requests, [], "nothing reached the executor");
 	});
 
-	it("refuses a codemode script's subagent_workflow without a source, and runs its launches in the background", async () => {
-		const { tools, requests, fromScript } = coreToolsWithRecorder();
-		fromScript("subagent_workflow", "nested-1");
-		await assert.rejects(tools.get("subagent_workflow")!("nested-1", {}, undefined, undefined, {}), (error: Error) => error.message === "subagent_workflow reads a ```js block from the reply, which a codemode script has none of. Pass the script source as script, or a path as file.");
-		fromScript("subagent", "nested-2");
-		await assert.rejects(tools.get("subagent")!("nested-2", { agent: "a", task: "t", async: false }, undefined, undefined, {}), /^Error: subagent launches from a codemode script must be async: omit async or pass async:true\./);
-		assert.deepEqual(requests, []);
-		fromScript("subagent_workflow", "nested-3");
-		await tools.get("subagent_workflow")!("nested-3", { script: "return 1;" }, undefined, undefined, {});
-		assert.deepEqual(requests, [{ workflowScript: "return 1;", async: true }]);
-	});
-
 	it("give scripts a launch's run ids as structured content, which the model's declaration leaves out", async () => {
 		const registered = new Map<string, { execute: Execute; outputSchema?: unknown; parameters: unknown; description: string }>();
 		const pi = { on: () => {}, registerTool: (tool: { name: string; execute: Execute; outputSchema?: unknown; parameters: unknown; description: string }) => registered.set(tool.name, tool) };
@@ -143,18 +124,17 @@ describe("each core tool", () => {
 
 describe("launch reply facts", () => {
 	it("name how to continue a finished or paused foreground run", () => {
-		assert.deepEqual(launchFacts({ agent: "scout", task: "t" }, reply({ runId: "1234567890ab", results: [{ agent: "scout" } as never] }), {}), ['Run 12345678 is done. To continue it: subagent_resume({id:"12345678", message})']);
-		assert.deepEqual(launchFacts({ agent: "scout", task: "t" }, reply({ runId: "1234567890ab", results: [{ agent: "scout", interrupted: true } as never] }), {}), ['Run 12345678 is paused. To continue it: subagent_resume({id:"12345678", message})']);
+		assert.deepEqual(launchFacts(reply({ runId: "1234567890ab", results: [{ agent: "scout" } as never] }), {}), ['Run 12345678 is done. To continue it: subagent_resume({id:"12345678", message})']);
+		assert.deepEqual(launchFacts(reply({ runId: "1234567890ab", results: [{ agent: "scout", interrupted: true } as never] }), {}), ['Run 12345678 is paused. To continue it: subagent_resume({id:"12345678", message})']);
 	});
 
 	it("tell a fanout child that its background launch does not wake it", () => {
-		assert.deepEqual(launchFacts({ agent: "scout", task: "t" }, reply({ asyncId: "abcdef12-run" }), { child: true }), [CHILD_LAUNCH_FACT]);
-		assert.equal(CHILD_LAUNCH_FACT, "Its result does not wake you: collect it with subagent_wait before you finish.");
-		assert.deepEqual(launchFacts({ agent: "scout", task: "t" }, reply({ asyncId: "abcdef12-run" }), {}), [], "a parent's background launch needs no fact: its result wakes the parent");
+		assert.deepEqual(launchFacts(reply({ asyncId: "abcdef12-run" }), { child: true }), ["Its result does not wake you: collect it with subagent_wait before you finish."]);
+		assert.deepEqual(launchFacts(reply({ asyncId: "abcdef12-run" }), {}), [], "a parent's background launch needs no fact: its result wakes the parent");
 	});
 
-	it("list a fork's size, other live runs in the folder and a capped writer, and nothing for errors or management calls", () => {
-		const facts = launchFacts({ agent: "worker", task: "t" }, reply({ asyncId: "abcdef12-run" }), {
+	it("list a fork's size, other live runs in the folder and a capped writer", () => {
+		const facts = launchFacts(reply({ asyncId: "abcdef12-run" }), {
 			fork: { sessionBytes: 2048, folder: "/sessions/forks" },
 			liveRunsInCwd: { cwd: "/repo", runs: [{ label: "worker", id: "aaaa1111" }] },
 			cappedWriter: "worker",
@@ -162,9 +142,6 @@ describe("launch reply facts", () => {
 		assert.match(facts[0]!, /^Fork: the child got a copy of this session \(2\.0 KB\) under \/sessions\/forks\./);
 		assert.equal(facts[1], "⚠ Also running from /repo: worker aaaa1111.");
 		assert.match(facts[2]!, /^⚠ worker is a writer \(acceptanceRole: writer\) with a toolBudget/);
-		assert.equal(facts.some((fact) => /One writer per folder/.test(fact)), false, "the rule lives in worktree's description now");
-		assert.deepEqual(launchFacts({ agent: "worker", task: "t" }, reply({}, true), { child: true }), []);
-		assert.deepEqual(launchFacts({ action: "status" }, reply({}), { child: true }), []);
 	});
 
 	it("tell a reviewer launched with context fork that it works better fresh, and say nothing for a forked worker, a fresh reviewer or a fork the config chose", () => {
@@ -179,7 +156,7 @@ describe("launch reply facts", () => {
 		const factsFor = (request: Record<string, unknown>, details: Partial<Details> = {}) => {
 			const result = reply({ asyncId: "abcdef12-run", ...details });
 			const reviewer = forkedReviewer(request, find);
-			return launchFacts(request, result, { fork, ...(reviewer ? { forkedReviewer: reviewer } : {}) });
+			return launchFacts(result, { fork, ...(reviewer ? { forkedReviewer: reviewer } : {}) });
 		};
 		for (const request of [
 			{ agent: "reviewer", task: "t", context: "fork" },
@@ -202,11 +179,10 @@ describe("launch reply facts", () => {
 			assert.match(facts[0]!, /^Fork: /);
 		}
 		assert.equal(forkedReviewer({ agent: "reviewer", task: "t", context: "fresh" }, find), undefined);
-		assert.deepEqual(launchFacts({ agent: "reviewer", task: "t" }, reply({ asyncId: "abcdef12-run" }), {}), [], "a fresh launch gets no fact");
+		assert.deepEqual(launchFacts(reply({ asyncId: "abcdef12-run" }), {}), [], "a fresh launch gets no fact");
 	});
 
-	it("end the error reply of a background launch that could not start with what to do, and leave refused calls and foreground failures as they were", async () => {
-		const startLine = "Retry the same call once; if it fails again, report this error and the run's state to the user, since doing the work another way needs their approval.";
+	it("leave refused calls and foreground failures without the could-not-start line", async () => {
 		const replies: Array<{ content: Array<{ type: "text"; text: string }>; isError: true; details: Details }> = [];
 		const tools = new Map<string, Execute>();
 		registerFronts({ on: () => undefined, registerTool: (tool: { name: string; execute: Execute }) => tools.set(tool.name, tool.execute) } as never, coreFronts(), {
@@ -218,15 +194,10 @@ describe("launch reply facts", () => {
 			if (details) replies.push({ content: [{ type: "text", text: "failed" }], isError: true, details: { mode: "single", results: [], ...details } as Details });
 			return tools.get(tool)!("c1", params, undefined, undefined, {}).then(() => assert.fail("the call succeeded"), (error: Error) => error.message);
 		};
-		assert.equal(await call("subagent", { agent: "probe", task: "t" }, { startFailed: true }), `failed\n${startLine}`, "a background runner that could not start");
-		assert.equal(await call("subagent_workflow", { script: "return 1;" }, { mode: "workflow", startFailed: true }), `failed\n${startLine}`, "a background workflow that could not start");
 		assert.equal(await call("subagent_workflow", { script: "return 1;", async: false }, { mode: "workflow", workflow: { failureKind: "runtime" } as never }), "failed", "a foreground workflow whose runtime failed may have finished work a retry would repeat");
 		assert.equal(await call("subagent", { tasks: [{ agent: "probe", task: "t" }], async: false }, { mode: "workflow", workflow: { failureKind: "runtime" } as never }), "failed", "so may foreground tasks");
 		assert.equal(await call("subagent", { agent: "probe", task: "t" }, {}), "failed", "an executor refusal");
 		assert.equal(await call("subagent_workflow", { script: "return 1;", async: false }, { mode: "workflow", workflow: { failureKind: "validation" } as never }), "failed", "a refused workflow");
-		const refused = await call("subagent", { agent: "probe", task: "t", options: { bogus: 1 } });
-		assert.match(refused, /^subagent: unknown options key 'bogus'\./);
-		assert.ok(!refused.includes(startLine), refused);
 	});
 });
 
@@ -234,8 +205,8 @@ describe("core tool definitions", () => {
 	it("are the same for parent and children: children that cannot launch get the same subagent_wait", () => {
 		const parent = coreFronts({ rareTools: true });
 		assert.deepEqual(parent.map((front) => front.name), ["subagent", "subagent_agents", "subagent_status", "subagent_steer", "subagent_resume", "subagent_stop", "subagent_wait", "subagent_reply", "subagent_workflow"]);
-		assert.equal(parent.find((front) => front.name === "subagent_wait"), waitFront());
-		assert.equal(JSON.stringify(coreFronts().map(({ name, description, parameters }) => ({ name, description, parameters }))), JSON.stringify(parent.map(({ name, description, parameters }) => ({ name, description, parameters }))));
+		assert.equal(parent.find((front) => front.name === "subagent_wait"), WAIT_FRONT);
+		assert.equal(JSON.stringify(coreFronts({ rareTools: true }).map(({ name, description, parameters }) => ({ name, description, parameters }))), JSON.stringify(parent.map(({ name, description, parameters }) => ({ name, description, parameters }))));
 	});
 });
 
@@ -299,7 +270,7 @@ describe("the parent session's subagent tools", () => {
 
 	after(async () => {
 		for (const session of sessions) {
-			await (session.extensionRunner as unknown as { emit(event: unknown): Promise<void> }).emit({ type: "session_shutdown", reason: "quit" });
+			await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
 			session.dispose();
 		}
 		mockPi.uninstall();
@@ -320,7 +291,7 @@ describe("the parent session's subagent tools", () => {
 		await withSearch.prompt("go");
 		const [unknown, action, rare, packed, workflow] = results(withSearch);
 		assert.match(unknown!.text, /bogus/);
-		assert.equal(action!.text, 'subagent: action was replaced by tools of its own: subagent_agents, subagent_status, subagent_steer, subagent_resume, subagent_stop, subagent_wait (not from scripts), subagent_reply. Schedules, missions, worktrees, agent files and the rest have tools of their own, such as subagent_schedule. If they are not in your tool list, find them with tool_search, by what you want to do (for example "schedule").');
+		assert.equal(action!.text, 'subagent: action was replaced by tools of its own: subagent_agents, subagent_status, subagent_steer, subagent_resume, subagent_stop, subagent_wait (not from scripts), subagent_reply. Schedules, missions, worktrees, agent files and the rest have their own subagent_* tools; if one is not in your tool list, find it with tool_search by what you want to do ("schedule").');
 		for (const reply of [rare!, packed!]) assert.equal(reply.text, action!.text, "a rare action gets the same text as any other");
 		assert.equal(workflow!.text, "subagent: for several children at once pass tasks:[{agent, task}]; for a workflow script use subagent_workflow.");
 		assert.ok([unknown, action, rare, packed, workflow].every((reply) => reply!.isError));
@@ -329,6 +300,42 @@ describe("the parent session's subagent tools", () => {
 		await withoutSearch.prompt("go");
 		assert.deepEqual(results(withoutSearch).map((reply) => reply.text), results(withSearch).map((reply) => reply.text), "without tool_search the texts are the same");
 		assert.equal(mockPi.callCount(), 0, "nothing launched");
+	});
+
+	it("tell a call that names no child how to name one, and end the turn when the same refused call comes again", { timeout: 60_000 }, async () => {
+		mockPi.reset();
+		mockPi.onCall({ output: "done" });
+		const empty: Call = ["subagent", { options: {} }];
+		const steps: Step[] = [empty, empty];
+		let requests = 0;
+		const session = await startParent(steps, { onRequest: () => { requests++; } });
+		await session.prompt("go");
+		const [first, repeated] = results(session);
+		assert.equal(first!.text, 'subagent: this call names no child, so nothing ran. Pass agent and task for one, subagent({agent, task}), or tasks:[{agent, task}] for several in parallel; run a workflow script, or this reply\'s ```js workflow block, with subagent_workflow.');
+		assert.equal(repeated!.text, `${first!.text}\nThis turn stopped: subagent was refused the same call twice in a row, so nothing ran: {"options":{}}. Fix the call as the error says before calling again.`);
+		assert.ok(first!.isError && repeated!.isError);
+		assert.equal(requests, 2, "no model request after the repeat");
+
+		steps.push(empty, ["subagent", { agent: "probe", task: "Inspect", async: false }], empty, "done");
+		await session.prompt("go");
+		const later = results(session).slice(2);
+		assert.equal(requests, 6, "a new prompt and a valid call each start the count again");
+		assert.deepEqual(later.map((reply) => reply.isError), [true, false, true]);
+		assert.ok(later.every((reply) => !reply.text.includes("This turn stopped")), JSON.stringify(later));
+		assert.equal(mockPi.callCount(), 1);
+	});
+
+	it("start the count again when another extension's tool runs between two refused calls", { timeout: 60_000 }, async () => {
+		mockPi.reset();
+		const empty: Call = ["subagent", { options: {} }];
+		let requests = 0;
+		const noop: ExtensionFactory = (pi) => pi.registerTool({ name: "noop", label: "Noop", description: "Does nothing.", parameters: Type.Object({}), execute: async () => ({ content: [{ type: "text", text: "nothing" }], details: undefined }) });
+		const session = await startParent([empty, ["noop", {}], empty, "done"], { extensions: [noop], onRequest: () => { requests++; } });
+		await session.prompt("go");
+		const replies = results(session);
+		assert.deepEqual(replies.map((reply) => [reply.tool, reply.isError]), [["subagent", true], ["noop", false], ["subagent", true]]);
+		assert.equal(replies[2]!.text, replies[0]!.text, "the second refusal does not stop the turn");
+		assert.equal(requests, 4);
 	});
 
 	for (const scripts of [true, false]) it(`corrects malformed batch calls before hooks or launches with workflow scripts ${scripts ? "on" : "off"}`, { timeout: 60_000 }, async () => {
@@ -422,7 +429,6 @@ describe("the parent session's subagent tools", () => {
 	});
 
 	it("end a background launch whose runner could not start with what to do, and leave a refused cwd or workflow script as it was", { timeout: 60_000 }, async () => {
-		const startLine = "Retry the same call once; if it fails again, report this error and the run's state to the user, since doing the work another way needs their approval.";
 		mockPi.reset();
 		const session = await startParent([
 			["subagent", { agent: "probe", task: "Inspect" }],
@@ -444,18 +450,17 @@ describe("the parent session's subagent tools", () => {
 		const [failed, missingCwd, badScript] = results(session);
 		assert.equal(failed!.isError, true);
 		assert.match(failed!.text, /\nFailed to start async run '[^']+': /);
-		assert.ok(failed!.text.endsWith(`\n${startLine}`), failed!.text);
+		assert.ok(failed!.text.endsWith(`\n${START_LINE}`), failed!.text);
 		assert.equal(missingCwd!.isError, true);
 		assert.match(missingCwd!.text, /cwd does not exist/);
-		assert.ok(!missingCwd!.text.includes(startLine), missingCwd!.text);
+		assert.ok(!missingCwd!.text.includes(START_LINE), missingCwd!.text);
 		assert.equal(badScript!.isError, true);
 		assert.match(badScript!.text, /Unexpected token/);
-		assert.ok(!badScript!.text.includes(startLine), badScript!.text);
+		assert.ok(!badScript!.text.includes(START_LINE), badScript!.text);
 		assert.equal(mockPi.callCount(), 0, "nothing ran");
 	});
 
 	it("end a background tasks or workflow launch whose run could not be created with what to do", { timeout: 60_000 }, async () => {
-		const startLine = "Retry the same call once; if it fails again, report this error and the run's state to the user, since doing the work another way needs their approval.";
 		mockPi.reset();
 		const session = await startParent([
 			["subagent", { tasks: [{ agent: "probe", task: "a" }, { agent: "probe", task: "b" }] }],
@@ -475,7 +480,7 @@ describe("the parent session's subagent tools", () => {
 		for (const reply of [tasks!, workflow!]) {
 			assert.equal(reply.isError, true);
 			assert.match(reply.text, /Failed to create async workflow storage: /);
-			assert.ok(reply.text.endsWith(`\n${startLine}`), reply.text);
+			assert.ok(reply.text.endsWith(`\n${START_LINE}`), reply.text);
 		}
 		assert.equal(mockPi.callCount(), 0, "nothing ran");
 	});

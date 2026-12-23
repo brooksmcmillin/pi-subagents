@@ -256,7 +256,7 @@ describe("nested control routing", () => {
 
 			const missed = await createExecutor(state).execute("status-missed", { action: "status", id: "no-such-run" }, new AbortController().signal, undefined, ctx(root));
 			assert.equal(missed.isError, true);
-			assert.match(text(missed), /^Status target: run no-such-run\nAsync run not found for 'no-such-run'\. No run matches that id or prefix\./);
+			assert.match(text(missed), /^Status target: run no-such-run\nNo run matches 'no-such-run' as an id or prefix\./);
 			assert.doesNotMatch(text(missed), /Spawn budget|Active async capacity/);
 			for (const hasUI of [false, true]) {
 				const implicit = await createExecutor(state).execute("implicit-transcript", { action: "status", view: "transcript" }, new AbortController().signal, undefined, { ...ctx(root), hasUI });
@@ -330,7 +330,7 @@ describe("nested control routing", () => {
 
 			const missed = await lookup("shared-absent");
 			assert.equal(missed.isError, true);
-			assert.equal(text(missed), "Status target: run shared-absent\nAsync run not found for 'shared-absent'. No run matches that id or prefix. Use the run id from the launch reply.");
+			assert.equal(text(missed), "Status target: run shared-absent\nNo run matches 'shared-absent' as an id or prefix. Use the run id from the launch reply.");
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
 		}
@@ -423,6 +423,22 @@ describe("nested control routing", () => {
 				const payload = event.payload as { to?: unknown };
 				return payload.to === "attacker-target" || payload.to === "attacker-leaf";
 			}), false);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("refuses resume options for a live nested run, whose message goes to the run as it is, and sends no request", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-nested-live-resume-options-"));
+		try {
+			const route = createNestedRun("nested-live-options", "running");
+			const executor = createExecutor(stateWithNestedRoute(route), [], true);
+			const refused = await executor.execute("resume", { action: "resume", id: "nested-live-options", message: "continue", timeoutMs: 60_000 }, new AbortController().signal, undefined, ctx(root));
+			assert.equal(refused.isError, true);
+			assert.equal(text(refused), "Resuming a nested run that is still running does not take options.timeoutMs: the message goes to the live run as it is. Omit it.");
+			const foreground = await executor.execute("resume", { action: "resume", id: "nested-live-options", message: "continue", async: false }, new AbortController().signal, undefined, ctx(root));
+			assert.match(text(foreground), /does not accept async: false/);
+			assert.deepEqual(readNestedControlRequests(route), []);
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
 		}

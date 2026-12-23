@@ -24,11 +24,10 @@ import {
 } from "../../shared/types.ts";
 import { nestedRunScope } from "../shared/nested-events.ts";
 import { formatDuration, shortenPath } from "../../shared/formatters.ts";
-import { toAgentToolUsage } from "../../shared/utils.ts";
+import { attributeChildUsage, toAgentToolUsage, type ChildUsageRecorder } from "../../shared/utils.ts";
 import { collectWaitCompletions } from "./wait-completions.ts";
 import { formatResumeFirstFailedRunsNote } from "./resume-guidance.ts";
 import { formatTimeoutRecoveryLines } from "../shared/mutation-evidence.ts";
-import { waitCall } from "../../shared/wait-call.ts";
 import { toolCall } from "../../shared/tool-call.ts";
 
 const ACTIVE_STATES: ReadonlyArray<AsyncRunSummary["state"]> = ["queued", "running"];
@@ -77,8 +76,17 @@ export interface SubagentWaitDeps {
 	failOnFailedRuns?: boolean;
 	/** Internal auto-drain mode surfaces actionable attention as an error. */
 	failOnAttention?: boolean;
+	/** Records collected children's usage per model in the parent session; auto-drain discards its results and omits it. */
+	usageRecorder?: ChildUsageRecorder;
 	/** Durable owned supervisor-request barrier used by headless auto-drain. */
 	hasPendingSupervisorRequest?: () => boolean;
+	/**
+	 * Child usage earlier wait results already carried, per run id and child position (`<runId>#<index>`), so per-model records can carry each child's own remainder. Pi adds every tool
+	 * result's usage to the session totals, so a later wait on the same run carries only
+	 * what its result adds, such as a final result after an interrupt's paused one.
+	 * Auto-drain omits it: its results never reach the session.
+	 */
+	usageDelivered?: Map<string, Usage>;
 	/** Aborted when the user sends a message; the wait then yields without an error. */
 	userInputSignal?: AbortSignal;
 	/** Arm a durable exact-target wait subscription in a long-lived interactive runtime. */
@@ -207,7 +215,7 @@ function foregroundChildrenNeedingAttention(run: ForegroundResumeRun, indices: S
 function formatForegroundAttention(run: ForegroundResumeRun, children: ReturnType<typeof foregroundChildrenNeedingAttention>, elapsedMs: number): AgentToolResult<Details> {
 	const childList = children.map((child) => `${child.agent}${child.index === undefined ? "" : `#${child.index}`}`).join(", ");
 	return result(
-		`Waited ${formatDuration(elapsedMs)} for remembered detached foreground run "${run.runId}"; attention required. ${children.length} child run(s) need attention: ${childList}. Reply to any pending supervisor request, then call ${waitCall({ id: run.runId })} again or inspect status; do not resume or launch a replacement while it remains detached.`,
+		`Waited ${formatDuration(elapsedMs)} for remembered detached foreground run "${run.runId}"; attention required. ${children.length} child run(s) need attention: ${childList}. Reply to any pending supervisor request, then call ${toolCall("subagent_wait", { id: run.runId })} again or inspect status; do not resume or launch a replacement while it remains detached.`,
 	);
 }
 
@@ -299,27 +307,31 @@ function summarizeTerminalRuns(runs: AsyncRunSummary[], providerFinishedCount = 
 	return parts.join(", ");
 }
 
-function completionUsage(completions: WaitCompletion[] | undefined): Usage | undefined {
+const USAGE_FIELDS = ["input", "output", "cacheRead", "cacheWrite", "cost", "turns"] as const;
+
+function completionUsage(completions: WaitCompletion[] | undefined, deps: Pick<SubagentWaitDeps, "usageDelivered" | "usageRecorder"> | undefined): Usage | undefined {
 	if (!completions?.length) return undefined;
-	const usage: Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 };
-	let projected = false;
-	for (const completion of completions) {
-		for (const child of completion.results ?? []) {
-			if (!child.usage || (child.usage.input === 0 && child.usage.output === 0 && child.usage.cacheRead === 0 && child.usage.cacheWrite === 0 && child.usage.cost === 0 && child.usage.turns === 0)) continue;
-			projected = true;
-			usage.input += child.usage.input;
-			usage.output += child.usage.output;
-			usage.cacheRead += child.usage.cacheRead;
-			usage.cacheWrite += child.usage.cacheWrite;
-			usage.cost += child.usage.cost;
-			usage.turns += child.usage.turns;
+	// Each child's undelivered part is computed before attribution, so per-model records never repeat usage an earlier wait carried.
+	const undelivered = completions.flatMap((completion) => (completion.results ?? []).map((child, index) => {
+		const key = `${completion.runId}#${index}`;
+		const prior = deps?.usageDelivered?.get(key);
+		const delta: Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 };
+		const seen: Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 };
+		for (const field of USAGE_FIELDS) {
+			const now = child.usage?.[field] ?? 0;
+			const before = prior?.[field] ?? 0;
+			delta[field] = Math.max(0, now - before);
+			seen[field] = Math.max(now, before);
 		}
-	}
-	return projected ? usage : undefined;
+		if (deps?.usageDelivered && USAGE_FIELDS.some((field) => seen[field] > 0)) deps.usageDelivered.set(key, seen);
+		return { ...child, runId: child.runId ?? completion.runId, usage: delta };
+	}));
+	const usage = attributeChildUsage(undelivered, deps?.usageRecorder);
+	return USAGE_FIELDS.some((field) => usage[field] > 0) ? usage : undefined;
 }
 
-function result(text: string, isError = false, completions?: WaitCompletion[]): AgentToolResult<Details> {
-	const usage = completionUsage(completions);
+function result(text: string, isError = false, completions?: WaitCompletion[], deps?: Pick<SubagentWaitDeps, "usageDelivered" | "usageRecorder">): AgentToolResult<Details> {
+	const usage = completionUsage(completions, deps);
 	for (const completion of completions ?? []) {
 		if (completion.workflowReceiptPath) text += `\nWorkflow receipt [${completion.runId}]: ${completion.workflowReceiptPath}`;
 	}
@@ -563,7 +575,7 @@ async function waitForDetachedForegroundRun(
 		}
 		if (now() - startedAt >= timeoutMs) {
 			return windowElapsedResult(
-				`Wait window elapsed after ${formatDuration(timeoutMs)} with remembered foreground run "${run.runId}" still detached. Reply to any pending supervisor request, then call ${waitCall({ id: run.runId })} again or inspect status; do not resume or launch a replacement while it remains detached.`,
+				`Wait window elapsed after ${formatDuration(timeoutMs)} with remembered foreground run "${run.runId}" still detached. Reply to any pending supervisor request, then call ${toolCall("subagent_wait", { id: run.runId })} again or inspect status; do not resume or launch a replacement while it remains detached.`,
 				[run.runId],
 			);
 		}
@@ -662,7 +674,7 @@ export async function waitForSubagents(
 				const completions = collectScopedCompletions([selected.run], deps, references);
 				return result(
 					`Run "${selected.id}" is terminal. Outcome: ${summarizeTerminalRuns([selected.run])}.${formatCompletionRecovery(completions)}${references.length ? `\n${references.join("\n")}` : ""}`,
-					deps.failOnFailedRuns === true && (selected.run.state === "failed" || selected.run.state === "partial"), completions,
+					deps.failOnFailedRuns === true && (selected.run.state === "failed" || selected.run.state === "partial"), completions, deps,
 				);
 			} catch (error) {
 				return result(error instanceof Error ? error.message : String(error), true);
@@ -746,7 +758,7 @@ export async function waitForSubagents(
 		}
 		if (now() - startedAt >= timeoutMs) {
 			return windowElapsedResult(
-				`Wait window elapsed after ${formatDuration(timeoutMs)} with ${activeInitialRuns.length} async run(s) and ${activeInitialProviderItems.length} provider item(s) still active: ${stillActive}. The work keeps going; call ${waitCall()} again or inspect ${toolCall("subagent_status")}.`,
+				`Wait window elapsed after ${formatDuration(timeoutMs)} with ${activeInitialRuns.length} async run(s) and ${activeInitialProviderItems.length} provider item(s) still active: ${stillActive}. The work keeps going; call ${toolCall("subagent_wait")} again or inspect ${toolCall("subagent_status")}.`,
 				activeInitialRuns.map((run) => run.id),
 				activeInitialProviderItems,
 			);
@@ -759,7 +771,7 @@ export async function waitForSubagents(
 			providerSnapshot = params.id ? providerSnapshot : backgroundWorkForSession(deps, now());
 			for (const provider of initialProviderNames) {
 				if (!providerSnapshot.providers.includes(provider)) {
-					return result(`Background-work provider '${provider}' disappeared while ${waitCall()} was tracking its active work; completion cannot be confirmed.`, true);
+					return result(`Background-work provider '${provider}' disappeared while ${toolCall("subagent_wait")} was tracking its active work; completion cannot be confirmed.`, true);
 				}
 			}
 			providerActive = providerSnapshot.items;
@@ -798,7 +810,7 @@ export async function waitForSubagents(
 	// Only when watchdog attention alone ended the wait: stopOnAttention: false would have kept blocking.
 	const keepWaitingHint = stopOnAttention && supervisorAttentionHint === ""
 		&& (waitForAll || finishedAsyncCount + providerFinishedCount === 0)
-		? ` These runs are still running and none is waiting on a supervisor reply. To keep waiting through this kind of attention, call ${waitCall({ stopOnAttention: false })} again; supervisor requests still end that wait.`
+		? ` These runs are still running and none is waiting on a supervisor reply. To keep waiting through this kind of attention, call ${toolCall("subagent_wait", { stopOnAttention: false })} again; supervisor requests still end that wait.`
 		: "";
 	const attentionNote = relevantAttention.length > 0
 		? ` ${relevantAttention.length} run(s) need attention: ${relevantAttention.map((run) => run.id).join(", ")} —${supervisorAttentionHint} inspect with ${toolCall("subagent_status")} then steer a top-level live async child, resume a paused/completed/failed child, or interrupt explicitly.${keepWaitingHint}`
@@ -828,13 +840,14 @@ export async function waitForSubagents(
 			`Waited ${elapsed} for ${scope}; ${status}.${outcome}${recoveryNote}${resumeGuidance}${attentionNote}${foregroundNote} Completion/control events have been observed; inspect status if a notification is not visible yet.`,
 			(deps.failOnFailedRuns === true && failedAsyncCount > 0) || (deps.failOnAttention === true && relevantAttention.length > 0),
 			completions,
+			deps,
 		);
 	}
 
 	const finishedCount = finishedAsyncCount + providerFinishedCount;
 	const subject = initialProviderIds.size === 0 ? "run(s)" : "item(s)";
 	const remainder = stillRunning > 0
-		? ` ${stillRunning} ${subject} still in flight — call ${waitCall()} again to catch the next one.`
+		? ` ${stillRunning} ${subject} still in flight — call ${toolCall("subagent_wait")} again to catch the next one.`
 		: relevantAttention.length > 0
 			? " No other work is waitable until attention is handled."
 			: initialProviderIds.size === 0 ? " No runs remain in flight." : " No work remains in flight.";
@@ -845,5 +858,6 @@ export async function waitForSubagents(
 		`Waited ${elapsed}; ${progress}.${outcome}${recoveryNote}${resumeGuidance}${attentionNote}${remainder} Relevant completion/control events have been observed; inspect status if a notification is not visible yet.`,
 		(deps.failOnFailedRuns === true && failedAsyncCount > 0) || (deps.failOnAttention === true && relevantAttention.length > 0),
 		completions,
+		deps,
 	);
 }

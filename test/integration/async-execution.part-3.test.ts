@@ -111,7 +111,7 @@ describe("async execution utilities", { skip: !available ? "pi packages not avai
 		});
 		mockPi.onCall({ output: "Compaction recovery must not run" });
 		const id = `async-no-compaction-recovery-after-successful-compaction-${Date.now().toString(36)}`;
-		executeAsyncSingle(id, {
+		await executeAsyncSingle(id, {
 			agent: "worker",
 			task: "Do work",
 			sessionFile,
@@ -145,7 +145,7 @@ describe("async execution utilities", { skip: !available ? "pi packages not avai
 			exitCode: 0,
 		});
 		const id = `async-mid-tool-exit-${Date.now().toString(36)}`;
-		executeAsyncSingle(id, {
+		await executeAsyncSingle(id, {
 			agent: "worker",
 			task: "Do work",
 			agentConfig: makeAgent("worker", { model: "openai/gpt-5-mini" }),
@@ -182,7 +182,7 @@ describe("async execution utilities", { skip: !available ? "pi packages not avai
 			exitCode: 0,
 		});
 		const id = `async-overlap-mid-tool-exit-${Date.now().toString(36)}`;
-		executeAsyncSingle(id, {
+		await executeAsyncSingle(id, {
 			agent: "worker",
 			task: "Do work",
 			agentConfig: makeAgent("worker", { model: "openai/gpt-5-mini" }),
@@ -222,7 +222,7 @@ describe("async execution utilities", { skip: !available ? "pi packages not avai
 				exitCode: 0,
 			});
 			const id = `async-terminal-diagnosis-${Date.now().toString(36)}`;
-			executeAsyncSingle(id, {
+			await executeAsyncSingle(id, {
 				agent: "worker",
 				task: "Do work",
 				agentConfig: makeAgent("worker", { model: "openai/gpt-5-mini" }),
@@ -263,7 +263,7 @@ describe("async execution utilities", { skip: !available ? "pi packages not avai
 		});
 		const id = `async-recovered-child-error-${Date.now().toString(36)}`;
 		const asyncDir = path.join(ASYNC_DIR, id);
-		executeAsyncSingle(id, {
+		await executeAsyncSingle(id, {
 			agent: "worker",
 			task: "Do work",
 			agentConfig: makeAgent("worker", { model: "openai/gpt-5-mini" }),
@@ -313,7 +313,7 @@ describe("async execution utilities", { skip: !available ? "pi packages not avai
 		});
 		const id = `async-provider-error-empty-stop-${Date.now().toString(36)}`;
 		const asyncDir = path.join(ASYNC_DIR, id);
-		executeAsyncSingle(id, {
+		await executeAsyncSingle(id, {
 			agent: "worker",
 			task: "Do work",
 			agentConfig: makeAgent("worker", { model: "openai/gpt-5-mini" }),
@@ -349,7 +349,7 @@ describe("async execution utilities", { skip: !available ? "pi packages not avai
 		const id = `async-file-only-${Date.now().toString(36)}`;
 		const resultPath = path.join(RESULTS_DIR, `${id}.json`);
 		const outputPath = path.join(tempDir, "async-file-only.md");
-		const run = executeAsyncSingle(id, {
+		const run = await executeAsyncSingle(id, {
 			agent: "analyst",
 			task: "Analyze without modifying files",
 			agentConfig: makeAgent("analyst", { tools: ["read", "grep", "find", "ls"] }),
@@ -400,7 +400,7 @@ describe("async execution utilities", { skip: !available ? "pi packages not avai
 		mockPi.onCall({ output: `${report}\n\n${timingFooter}` });
 		const id = `async-timing-footer-${Date.now().toString(36)}`;
 		const outputPath = path.join(tempDir, "async-review.md");
-		executeAsyncSingle(id, {
+		await executeAsyncSingle(id, {
 			agent: "reviewer",
 			task: "Review without modifying files",
 			agentConfig: makeAgent("reviewer", { tools: ["read", "grep", "find", "ls"] }),
@@ -505,7 +505,7 @@ describe("async execution utilities", { skip: !available ? "pi packages not avai
 		mockPi.onCall({ output: "async configured report" });
 		const id = `async-configured-output-base-${Date.now().toString(36)}`;
 		const outputBaseDir = path.join(tempDir, "async-configured-outputs");
-		const run = executeAsyncSingle(id, {
+		const run = await executeAsyncSingle(id, {
 			agent: "researcher",
 			task: "Write report",
 			agentConfig: makeAgent("researcher", { output: "context.md" }),
@@ -541,7 +541,7 @@ describe("async execution utilities", { skip: !available ? "pi packages not avai
 		mockPi.onCall({ output: "async override report" });
 		const id = `async-output-override-system-prompt-${Date.now().toString(36)}`;
 		const outputPath = path.join(tempDir, "async-custom-report.md");
-		const run = executeAsyncSingle(id, {
+		const run = await executeAsyncSingle(id, {
 			agent: "researcher",
 			task: "Write report",
 			agentConfig: makeAgent("researcher", {
@@ -577,7 +577,7 @@ describe("async execution utilities", { skip: !available ? "pi packages not avai
 	it("background single runs treat string false as disabled output", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
 		mockPi.onCall({ output: "async inline report" });
 		const id = `async-string-false-output-${Date.now().toString(36)}`;
-		const run = executeAsyncSingle(id, {
+		const run = await executeAsyncSingle(id, {
 			agent: "worker",
 			task: "Do work",
 			agentConfig: makeAgent("worker", { output: "default-report.md" }),
@@ -616,7 +616,7 @@ describe("async execution utilities", { skip: !available ? "pi packages not avai
 		const resultPath = path.join(RESULTS_DIR, `${id}.json`);
 		const sessionRoot = path.join(tempDir, "sessions");
 
-		executeAsyncSingle(id, {
+		await executeAsyncSingle(id, {
 			agent: "worker",
 			task: "Deploy app",
 			agentConfig: makeAgent("worker"),
@@ -656,7 +656,7 @@ describe("async execution utilities", { skip: !available ? "pi packages not avai
 		const resultPath = path.join(RESULTS_DIR, `${id}.json`);
 		const sessionRoot = path.join(tempDir, "sessions");
 
-		executeAsyncSingle(id, {
+		await executeAsyncSingle(id, {
 			agent: "worker",
 			task: "Implement and write the approved fixes using the available mutation tools",
 			agentConfig: makeAgent("worker", { tools: ["read", "write", "bash"], mutationTools: ["replace"] }),
@@ -735,7 +735,7 @@ export default function() {
 }
 `);
 			setChildSessionFactoryModule(factoryPath);
-			const launch = observer.launch(() => executeAsyncChain(id, {
+			const launch = await observer.launch(() => executeAsyncChain(id, {
 				chain: [{
 					parallel: [
 						{ agent: "first", task: "Edit tracked file" },
@@ -793,7 +793,7 @@ export default function() {
 		mockPi.onCall({ output: "I’ll do that now and report back after implementing.\n```acceptance-report\n{\"criteriaSatisfied\":[{\"id\":\"criterion-1\",\"status\":\"not-satisfied\",\"evidence\":\"no proof\"}]}\n```" });
 		const id = `async-v1-separate-${Date.now().toString(36)}`;
 
-		executeAsyncSingle(id, {
+		await executeAsyncSingle(id, {
 			agent: "worker",
 			task: "Implement the approved fixes",
 			agentConfig: makeAgent("worker"),
@@ -837,7 +837,7 @@ export default function() {
 		const id = `async-single-schema-${Date.now().toString(36)}`;
 		const outputPath = path.join(tempDir, `${id}.json`);
 
-		executeAsyncSingle(id, {
+		await executeAsyncSingle(id, {
 			agent: "worker",
 			task: "Return structured data",
 			agentConfig: makeAgent("worker"),
@@ -878,7 +878,7 @@ export default function() {
 		});
 		const id = `async-single-schema-rejected-${Date.now().toString(36)}`;
 
-		executeAsyncSingle(id, {
+		await executeAsyncSingle(id, {
 			agent: "worker",
 			task: "Return structured data",
 			agentConfig: makeAgent("worker"),
@@ -912,7 +912,7 @@ export default function() {
 		});
 		const id = `async-single-schema-length-${Date.now().toString(36)}`;
 
-		executeAsyncSingle(id, {
+		await executeAsyncSingle(id, {
 			agent: "worker",
 			task: "Return structured data",
 			agentConfig: makeAgent("worker"),
@@ -934,7 +934,7 @@ export default function() {
 		const prompts = () => fs.readdirSync(mockPi.dir).filter((name) => name.startsWith("call-") && name.endsWith(".json"))
 			.map((name) => (JSON.parse(fs.readFileSync(path.join(mockPi.dir, name), "utf-8")) as { args: string[] }).args.at(-1));
 		const runStructured = async (id: string) => {
-			executeAsyncSingle(id, {
+			await executeAsyncSingle(id, {
 				agent: "worker", task: "Return structured data", agentConfig: makeAgent("worker"),
 				ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-1" },
 				artifactConfig: { enabled: false, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: false, cleanupDays: 7 },
@@ -966,7 +966,7 @@ export default function() {
 	it("does not persist malformed outputSchema compiler text in background evidence", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
 		const sentinel = "BACKGROUND_PRIVATE_SCHEMA_SENTINEL";
 		const structuredOutputSchema = { type: "string", pattern: `${sentinel}_[invalid` };
-		const validation = await validateStructuredOutputValue(structuredOutputSchema, "value");
+		const validation = validateStructuredOutputValue(structuredOutputSchema, "value");
 		assert.equal(validation.status, "invalid");
 		if (validation.status !== "invalid") return;
 		assert.match(validation.message, new RegExp(sentinel));
@@ -978,7 +978,7 @@ export default function() {
 			],
 		});
 		const id = `async-single-malformed-schema-${Date.now().toString(36)}`;
-		executeAsyncSingle(id, {
+		await executeAsyncSingle(id, {
 			agent: "worker", task: "Return structured data", agentConfig: makeAgent("worker"),
 			ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-1" },
 			artifactConfig: { enabled: false, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: false, cleanupDays: 7 },
@@ -1108,7 +1108,7 @@ export default function() {
 		mockPi.onCall({ output: "structured", structuredOutput: { ok: true } });
 		const id = `async-schema-missing-acceptance-${Date.now().toString(36)}`;
 
-		executeAsyncSingle(id, {
+		await executeAsyncSingle(id, {
 			agent: "worker",
 			task: "Return structured data",
 			agentConfig: makeAgent("worker"),
@@ -1133,7 +1133,7 @@ export default function() {
 		const id = `async-no-edit-bash-${Date.now().toString(36)}`;
 		const sessionRoot = path.join(tempDir, "sessions");
 
-		executeAsyncSingle(id, {
+		await executeAsyncSingle(id, {
 			agent: "test-runner",
 			task: "Run cold start test after patch",
 			agentConfig: makeAgent("test-runner", { tools: ["read", "grep", "bash", "ls"] }),
@@ -1167,7 +1167,7 @@ export default function() {
 		const resultPath = path.join(RESULTS_DIR, `${id}.json`);
 		const sessionRoot = path.join(tempDir, "sessions");
 
-		executeAsyncSingle(id, {
+		await executeAsyncSingle(id, {
 			agent: "worker",
 			task: "Do work",
 			agentConfig: makeAgent("worker", { model: "gpt-5-mini" }),
@@ -1561,7 +1561,7 @@ export default function() {
 		mockPi.onCall({ output: "Done asynchronously" });
 
 		const id = `async-single-parent-model-${Date.now().toString(36)}`;
-		executeAsyncSingle(id, {
+		await executeAsyncSingle(id, {
 			agent: "worker",
 			task: "Do work",
 			agentConfig: makeAgent("worker"),
@@ -2080,7 +2080,7 @@ syncBuiltinESMExports();
 		const sessionFile = path.join(tempDir, "sessions", "fast.jsonl");
 		fs.mkdirSync(path.dirname(sessionFile), { recursive: true });
 		fs.writeFileSync(sessionFile, "", "utf-8");
-		executeAsyncSingle(sourceId, {
+		await executeAsyncSingle(sourceId, {
 			agent: "worker",
 			task: "Initial work",
 			agentConfig: makeAgent("worker", { model: luna.fullId }),
@@ -2117,7 +2117,7 @@ syncBuiltinESMExports();
 		const report = path.join(tempDir, "reports", "lane-writer-report.md");
 		fs.mkdirSync(path.dirname(sessionFile), { recursive: true });
 		fs.writeFileSync(sessionFile, "", "utf-8");
-		executeAsyncSingle(sourceId, {
+		await executeAsyncSingle(sourceId, {
 			agent: "worker",
 			task: "Initial work",
 			agentConfig: makeAgent("worker"),
@@ -2177,7 +2177,7 @@ syncBuiltinESMExports();
 		const sessionFile = path.join(tempDir, "sessions", "source.jsonl");
 		fs.mkdirSync(path.dirname(sessionFile), { recursive: true });
 		fs.writeFileSync(sessionFile, "", "utf-8");
-		executeAsyncSingle(sourceId, {
+		await executeAsyncSingle(sourceId, {
 			agent: "worker",
 			task: "Initial work",
 			agentConfig: makeAgent("worker"),
@@ -2444,7 +2444,7 @@ syncBuiltinESMExports();
 		mockPi.onCall({ output: "Done asynchronously" });
 
 		const id = `async-chain-parent-model-${Date.now().toString(36)}`;
-		executeAsyncChain(id, {
+		await executeAsyncChain(id, {
 			chain: [{ agent: "worker", task: "Do work" }],
 			agents: [makeAgent("worker")],
 			ctx: {
@@ -2479,7 +2479,7 @@ syncBuiltinESMExports();
 		mockPi.onCall({ output: "Done asynchronously" });
 
 		const id = `async-chain-empty-model-${Date.now().toString(36)}`;
-		executeAsyncChain(id, {
+		await executeAsyncChain(id, {
 			chain: [{ agent: "worker", task: "Do work", model: "" }],
 			agents: [makeAgent("worker", { model: "anthropic/claude-sonnet-4-5", thinking: "high" })],
 			ctx: {
@@ -2524,7 +2524,7 @@ syncBuiltinESMExports();
 
 		try {
 			writePackageSkill(taskCwd, "async-task-cwd-skill");
-			executeAsyncSingle(id, {
+			await executeAsyncSingle(id, {
 				agent: "worker",
 				task: "Do work",
 				agentConfig: makeAgent("worker", { skills: ["async-task-cwd-skill"] }),
@@ -2568,7 +2568,7 @@ syncBuiltinESMExports();
 		fs.mkdirSync(path.dirname(skillFile), { recursive: true });
 		fs.writeFileSync(skillFile, "---\ndescription: async local skill\n---\nLocal skill body\n", "utf-8");
 
-		executeAsyncSingle(id, {
+		await executeAsyncSingle(id, {
 			agent: "worker",
 			task: "Do work",
 			agentConfig: makeAgent("worker", { filePath: agentFile, skills: ["local"], skillPath: ["./skills"] }),
@@ -2595,7 +2595,7 @@ syncBuiltinESMExports();
 			return makeAgent(name, { filePath: agentFile, skills: ["local"], skillPath: ["./skills"] });
 		});
 
-		executeAsyncChain(id, {
+		await executeAsyncChain(id, {
 			chain: [{ parallel: [{ agent: "one", task: "One" }, { agent: "two", task: "Two" }], concurrency: 2 }],
 			resultMode: "parallel",
 			agents,
@@ -2624,7 +2624,7 @@ syncBuiltinESMExports();
 
 		try {
 			writePackageSkill(path.join(chainCwd, "packages", "app"), "async-chain-step-skill");
-			executeAsyncChain(id, {
+			await executeAsyncChain(id, {
 				chain: [{ agent: "worker", task: "Do work", cwd: "packages/app", skill: ["async-chain-step-skill"] }],
 				agents: [makeAgent("worker")],
 				ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-1" },
@@ -2680,7 +2680,7 @@ syncBuiltinESMExports();
 		const asyncDir = path.join(ASYNC_DIR, id);
 		const resultPath = path.join(RESULTS_DIR, `${id}.json`);
 
-		executeAsyncChain(id, {
+		await executeAsyncChain(id, {
 			chain: [{ parallel: [{ agent: "reader", task: "Read" }, { agent: "editor", task: "Edit" }] }],
 			agents: [makeAgent("reader"), makeAgent("editor")],
 			ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-1" },
@@ -2717,13 +2717,13 @@ syncBuiltinESMExports();
 		assert.equal(invariantViolated, false, "top-level currentTool drifted from running step tools");
 	});
 
-	it("returns a tool error when the detached runner config cannot be written", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, () => {
+	it("returns a tool error when the detached runner config cannot be written", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
 		const id = `async-write-fail-${Date.now().toString(36)}`;
 		assert.ok(TEMP_ROOT_DIR, "TEMP_ROOT_DIR should be available for async tests");
 		fs.mkdirSync(TEMP_ROOT_DIR, { recursive: true });
 		fs.mkdirSync(path.join(TEMP_ROOT_DIR, `async-cfg-${id}.json`), { recursive: true });
 
-		const result = executeAsyncSingle(id, {
+		const result = await executeAsyncSingle(id, {
 			agent: "worker",
 			task: "Do work",
 			agentConfig: makeAgent("worker"),
@@ -2751,7 +2751,7 @@ syncBuiltinESMExports();
 		const sessionFile = path.join(tempDir, "revival-exit-session.jsonl");
 		fs.writeFileSync(sessionFile, `${JSON.stringify({ type: "session", version: 1, id: "revival-exit-session", cwd: fs.realpathSync(tempDir) })}\n`);
 		mockPi.onCall({ output: "Initial work" });
-		executeAsyncSingle(sourceId, {
+		await executeAsyncSingle(sourceId, {
 			agent: "worker",
 			task: "Initial work",
 			agentConfig: makeAgent("worker"),
@@ -2817,6 +2817,8 @@ if (process.argv.some((arg) => arg.endsWith("subagent-runner-bootstrap.ts"))) pr
 			proc.once("close", (exitCode, signal) => { processEvents.push({ type: "close", exitCode, signal }); });
 		};
 		const preloadFile = path.join(tempDir, `${id}-exit-after-ack.mjs`);
+		// On Windows the spawned process is the cmd.exe that starts the runner, so the runner records its own pid.
+		const runnerPidFile = path.join(tempDir, `${id}-runner-pid`);
 		fs.writeFileSync(preloadFile, `
 import { createRequire, syncBuiltinESMExports } from "node:module";
 const require = createRequire(import.meta.url);
@@ -2826,7 +2828,10 @@ fs.renameSync = function(source, destination) {
 	const result = originalRenameSync.apply(this, arguments);
 	if (String(destination).endsWith("runner-startup.json")) {
 		try {
-			if (JSON.parse(fs.readFileSync(destination, "utf8")).state === "acknowledged") process.exit(42);
+			if (JSON.parse(fs.readFileSync(destination, "utf8")).state === "acknowledged") {
+				fs.writeFileSync(${JSON.stringify(runnerPidFile)}, String(process.pid));
+				process.exit(42);
+			}
 		} catch {}
 	}
 	return result;
@@ -2883,7 +2888,7 @@ syncBuiltinESMExports();
 		assert.equal(typeof status.error, "string");
 		assert.match(status.error, /exited before startup state '(?:acknowledged|confirmed)' \(exit code 42, signal none\)/);
 		assert.equal(result.content[0]?.text, `Failed to start async run '${id}': ${status.error}`);
-		assert.equal(status.pid, runnerPid);
+		assert.equal(status.pid, Number(fs.readFileSync(runnerPidFile, "utf8")));
 		assert.equal(terminal.state, "observed");
 		assert.equal(terminal.runId, id);
 		assert.equal(terminal.runnerProcessInstanceId, terminalEmission && (terminalEmission.candidate as { runnerProcessInstanceId?: unknown }).runnerProcessInstanceId);

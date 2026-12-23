@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
-import { SUBAGENT_TOOL_NAMES } from "../../src/shared/subagent-tool-names.ts";
+import { SUBAGENT_TOOL_NAMES } from "../../src/shared/tool-call.ts";
 import { resolvePiLaunchToolPlan } from "../../src/runs/shared/child-tool-plan.ts";
 import { buildInProcessChildLaunch } from "../../src/runs/shared/child-launch.ts";
 import { runSingleStepInner } from "../../src/runs/background/subagent-runner.ts";

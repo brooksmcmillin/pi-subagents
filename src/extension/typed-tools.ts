@@ -1,4 +1,4 @@
-import type { TSchema } from "typebox";
+import { Type, type TSchema } from "typebox";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { ExtensionAPI, ExtensionContext, ToolAnnotations, ToolDefinition, ToolExposure, ToolNamespace } from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
@@ -44,8 +44,11 @@ export interface FrontDeps {
 	/** The call row of each tool, by tool name. */
 	renderCall?(tool: string, args: Record<string, unknown>, theme: Parameters<NonNullable<ToolDefinition<TSchema, Details>["renderCall"]>>[1]): Component;
 	/** Fact lines a successful reply ends with, such as how to continue a finished foreground run. */
-	facts?(tool: string, request: SubagentParamsLike, result: AgentToolResult<Details>, ctx: ExtensionContext): string[] | Promise<string[]>;
+	facts?(tool: string, request: SubagentParamsLike, result: AgentToolResult<Details>, ctx: ExtensionContext): string[];
 }
+
+export const str = (description?: string) => Type.Optional(Type.String(description ? { description } : {}));
+export const strict = (properties: Record<string, TSchema>) => Type.Object(properties, { additionalProperties: false });
 
 export const errorResult = (text: string): AgentToolResult<Details> => ({ content: [{ type: "text", text }], isError: true, details: { mode: "management", results: [] } });
 
@@ -53,13 +56,13 @@ export const errorResult = (text: string): AgentToolResult<Details> => ({ conten
 export const scriptPath = (file: string): string => /[\\/]/.test(file) ? file : `./${file}`;
 
 /** Drops the fields a call left out. */
-export const defined = (fields: Record<string, unknown>): Record<string, unknown> => Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined));
+const defined = (fields: Record<string, unknown>): Record<string, unknown> => Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined));
 
 /**
  * A codemode script has no reply to read a ```js block from and nobody to answer a confirm dialog,
  * and a foreground child would outlive the script. Returns the request a script may run, or why not.
  */
-export function scriptRequest(label: string, request: SubagentParamsLike, authorityPolicy: AuthorityPolicyConfig | undefined): SubagentParamsLike | string {
+function scriptRequest(label: string, request: SubagentParamsLike, authorityPolicy: AuthorityPolicyConfig | undefined): SubagentParamsLike | string {
 	if (request.workflow === true && request.workflowScript === undefined) {
 		return `${label} reads a \`\`\`js block from the reply, which a codemode script has none of. Pass the script source as script, or a path as file.`;
 	}
@@ -118,6 +121,28 @@ export function registerFronts(pi: ExtensionAPI, fronts: readonly Front[], deps:
 	pi.on("tool_call", (event) => {
 		if (names.has(event.toolName) && event.parentToolCallId) nestedCallIds.add(event.toolCallId);
 	});
+	// A refused call depends only on its arguments, so sending it again gets the same refusal; a model
+	// that keeps resending it loops until someone aborts (#3542). The same refusal for the very next
+	// call ends the turn. Any tool call in between, another extension's too, starts the count again,
+	// so each call remembers the top-level call that started before it.
+	// Refusals from prepare are not counted: Pi reports them before execute and lets no such result end the turn.
+	let lastRefusal: { callId: string; key: string } | undefined;
+	let previousCallId: string | undefined;
+	const predecessors = new Map<string, string | undefined>();
+	pi.on("agent_start", () => { lastRefusal = undefined; });
+	pi.on("tool_execution_start", (event) => {
+		if (event.parentToolCallId !== undefined) return;
+		if (names.has(event.toolName)) predecessors.set(event.toolCallId, previousCallId);
+		previousCallId = event.toolCallId;
+	});
+	pi.on("tool_execution_end", (event) => { predecessors.delete(event.toolCallId); });
+	const repeated = (callId: string, name: string, args: unknown, text: string): boolean => {
+		const key = JSON.stringify([name, args, text]);
+		const repeat = lastRefusal?.key === key && predecessors.get(callId) === lastRefusal.callId;
+		lastRefusal = { callId, key };
+		return repeat;
+	};
+	const { renderResult, renderCall } = deps;
 	for (const front of fronts) {
 		const { prepare } = front;
 		const tool: ToolDefinition<TSchema, Details> = {
@@ -149,7 +174,10 @@ export function registerFronts(pi: ExtensionAPI, fronts: readonly Front[], deps:
 					request = deps.flatten(defined({ ...call, id: ids ? ids[0] : id }));
 					if (workflowScript !== undefined) request = { ...request, workflowScript: workflowScript as string };
 				} catch (error) {
-					return finalizeToolResult(errorResult(error instanceof Error ? error.message : String(error)));
+					const text = error instanceof Error ? error.message : String(error);
+					// Pi drops terminate on a codemode script's calls; the script sees the error and decides.
+					if (nested || !repeated(toolCallId, front.name, params, text)) return finalizeToolResult(errorResult(text));
+					return { ...errorResult(`${text}\nThis turn stopped: ${front.name} was refused the same call twice in a row, so nothing ran: ${JSON.stringify(params)}. Fix the call as the error says before calling again.`), terminate: true };
 				}
 				const runOne = async (one: SubagentParamsLike, runCtx: ExtensionContext = ctx): Promise<AgentToolResult<Details>> => {
 					try {
@@ -166,13 +194,13 @@ export function registerFronts(pi: ExtensionAPI, fronts: readonly Front[], deps:
 				let result = ids
 					? await runList(ids, request, { nested, signal, ctx, authorityPolicy: deps.authorityPolicy }, runOne)
 					: await runOne(request);
-				const facts = result.isError ? front.errorFacts?.(result) ?? [] : await deps.facts?.(front.name, request, result, ctx) ?? [];
+				const facts = result.isError ? front.errorFacts?.(result) ?? [] : deps.facts?.(front.name, request, result, ctx) ?? [];
 				if (facts.length) result = { ...result, content: [...result.content, ...facts.map((text) => ({ type: "text" as const, text }))] };
 				if (front.structured && !result.isError) result = { ...result, structuredContent: front.structured(result) as AgentToolResult<Details>["structuredContent"] };
 				return finalizeToolResult(result);
 			},
-			...(deps.renderResult ? { renderResult: (...args: Parameters<NonNullable<ToolDefinition<TSchema, Details>["renderResult"]>>) => deps.renderResult!(front.name, ...args) } : {}),
-			...(deps.renderCall ? { renderCall: (args: unknown, theme: Parameters<NonNullable<FrontDeps["renderCall"]>>[2]) => deps.renderCall!(front.name, args as Record<string, unknown>, theme) } : {}),
+			...(renderResult ? { renderResult: (...args: Parameters<NonNullable<ToolDefinition<TSchema, Details>["renderResult"]>>) => renderResult(front.name, ...args) } : {}),
+			...(renderCall ? { renderCall: (args: unknown, theme: Parameters<NonNullable<FrontDeps["renderCall"]>>[2]) => renderCall(front.name, args as Record<string, unknown>, theme) } : {}),
 		};
 		pi.registerTool(tool);
 	}

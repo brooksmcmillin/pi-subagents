@@ -27,7 +27,7 @@ import { inheritedNestedRouteOf } from "./nested-events.ts";
 import { createWaitExecute } from "../background/wait-tool.ts";
 import { drainOutstandingWork } from "../background/auto-drain.ts";
 import { MODEL_ONLY_TOOL } from "../../shared/extension-context.ts";
-import { SCRIPT_ONLY_HINT_END, scriptOnlyTools, waitFront } from "../../extension/core-tools.ts";
+import { SCRIPT_ONLY_HINT_END, scriptOnlyTools, WAIT_FRONT } from "../../extension/core-tools.ts";
 import { registerFronts } from "../../extension/typed-tools.ts";
 import type { SubagentParamsLike } from "../foreground/subagent-executor.ts";
 import {
@@ -365,7 +365,7 @@ export function systemMessagesBefore<T extends { role: string }>(messages: reado
 }
 
 /** The model that wrote a fork's inherited history. A `model_change` entry names no API. */
-export type InheritedModel = { provider: string; api?: string; model: string };
+type InheritedModel = { provider: string; api?: string; model: string };
 
 /**
  * The model of the last assistant message or `model_change` entry older than `forkedAt`. A fork
@@ -832,9 +832,9 @@ export default function registerSubagentPromptRuntime(pi: ExtensionAPI, config?:
 	const nestedRootRunId = inheritedNestedRouteOf(config)?.rootRunId;
 	if (!config.fanoutChild && typeof pi.registerTool === "function") {
 		const wait = createWaitExecute(pi, waitState, undefined, { nestedRootRunId });
-		registerFronts(pi, [waitFront()], {
+		registerFronts(pi, [WAIT_FRONT], {
 			flatten: (params) => params as SubagentParamsLike,
-			run: (id, request, _nested, signal, onUpdate, ctx) => wait(id, { id: request.id, all: request.all, nonBlocking: request.nonBlocking, timeoutMs: request.timeoutMs, stopOnAttention: request.stopOnAttention }, signal, onUpdate, ctx),
+			run: (_id, request, _nested, signal, onUpdate, ctx) => wait({ id: request.id, all: request.all, nonBlocking: request.nonBlocking, timeoutMs: request.timeoutMs, stopOnAttention: request.stopOnAttention }, signal, onUpdate, ctx),
 		});
 	}
 	const supervisorMetadata = childSupervisorMetadata(config);

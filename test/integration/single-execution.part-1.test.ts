@@ -5,7 +5,7 @@ import {
 	mockAssistantMessage, readCall, readCallArgs, readAllCallArgs, makeExecutor,
 	installSingleExecutionHooks,
 } from "../support/single-execution-fixture.ts";
-import { waitForAsyncResultFile, waitForAsyncState } from "../support/async-execution-fixture.ts";
+import { waitForAsyncEvent, waitForAsyncResultFile, waitForAsyncState } from "../support/async-execution-fixture.ts";
 import assert from "node:assert/strict";
 import fsDefault, * as fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -44,7 +44,7 @@ import { CHILD_WATCHDOG_STATUS_EVENT } from "../../src/watchdog/child-status.ts"
 import { createRunFanoutBudget } from "../../src/runs/shared/run-fanout-budget.ts";
 import { MainWatchdogRuntime } from "../../src/watchdog/runtime.ts";
 import { SUBAGENT_CHILD_ENV, type ChildRuntimeConfig } from "../../src/runs/shared/child-runtime-config.ts";
-import { createNestedRoute, parseNestedEventRecords } from "../../src/runs/shared/nested-events.ts";
+import { createNestedRoute, NESTED_EVENTS_DIR, parseNestedEventRecords } from "../../src/runs/shared/nested-events.ts";
 import { resolveMissionStoreLocation } from "../../src/missions/store.ts";
 import { missionStatePath } from "../../src/missions/workflow-state.ts";
 import { discardPreservedWorktrees } from "../../src/runs/shared/parallel-handoff.ts";
@@ -57,7 +57,7 @@ import { registerWorkflowResource } from "../../src/api/workflow-resources.ts";
 import { registerSubagentCapabilityCeiling } from "../../src/api/capability-ceiling.ts";
 import { appendWorkflowChildJournal, runtimeReplacedAbortReason, workflowChildFingerprint } from "../../src/workflows/workflow-reuse.ts";
 import { updateTerminalRunIndex } from "../../src/runs/background/terminal-run-index.ts";
-import { getActiveAsyncCapacitySnapshot } from "../../src/runs/background/active-async-capacity.ts";
+import { ACTIVE_ASYNC_CAPACITY_DIR, activeAsyncCapacitySessionKey, getActiveAsyncCapacitySnapshot } from "../../src/runs/background/active-async-capacity.ts";
 import { recoveryDescriptorPath, runLaunchDir } from "../../src/runs/shared/run-launch-folder.ts";
 import { writeFileCreatingDir } from "../support/helpers.ts";
 
@@ -2356,6 +2356,52 @@ Answer only from the supplied synthetic text.
 		});
 	});
 
+	describe("a background launch that fails after taking its capacity slot", () => {
+		const skip = !createSubagentExecutor ? "executor not importable" : undefined;
+		const failures = [
+			{ step: "its nested route cannot be created", method: "mkdirSync", fails: (target: string) => target.startsWith(NESTED_EVENTS_DIR) },
+			// The slot exists, so this is the count right after the acquire.
+			{ step: "the capacity count after it cannot be read", method: "readdirSync", fails: (target: string, poolDir: string) => target === poolDir && fs.existsSync(path.join(poolDir, "slot-0")) },
+		] as const;
+		for (const failure of failures) {
+			it(`gives the slot back when ${failure.step}`, { skip }, async (t) => {
+				const sessionId = `capacity-${failure.method}-${Date.now().toString(36)}`;
+				const poolDir = path.join(ACTIVE_ASYNC_CAPACITY_DIR, activeAsyncCapacitySessionKey(sessionId));
+				const ctx = makeMinimalCtx(tempDir);
+				ctx.sessionManager.getSessionId = () => sessionId;
+				const executor = makeExecutor([makeAgent("echo")], { maxActiveAsyncRunsPerSession: 1 });
+				const original = fsDefault[failure.method] as (...args: unknown[]) => unknown;
+				let failed = false;
+				t.mock.method(fsDefault, failure.method, ((target: fs.PathLike, ...rest: unknown[]) => {
+					if (!failed && failure.fails(String(target), poolDir)) {
+						failed = true;
+						throw Object.assign(new Error("too many open files"), { code: "EMFILE" });
+					}
+					return original(target, ...rest);
+				}) as never);
+				syncBuiltinESMExports();
+				const previousDepth = process.env.PI_SUBAGENT_DEPTH;
+				process.env.PI_SUBAGENT_DEPTH = "0";
+				let outcome: string;
+				try {
+					outcome = await executor.execute("capacity-failure", { agent: "echo", task: "Never starts", async: true }, new AbortController().signal, undefined, ctx)
+						.then((result) => result.content[0]?.text ?? "", (error: Error) => error.message);
+				} finally {
+					t.mock.restoreAll();
+					syncBuiltinESMExports();
+					if (previousDepth === undefined) delete process.env.PI_SUBAGENT_DEPTH;
+					else process.env.PI_SUBAGENT_DEPTH = previousDepth;
+				}
+				try {
+					assert.match(outcome, /too many open files/);
+					assert.deepEqual(getActiveAsyncCapacitySnapshot(sessionId, 1), { used: 0, limit: 1 });
+				} finally {
+					fs.rmSync(poolDir, { recursive: true, force: true });
+				}
+			});
+		}
+	});
+
 	describe("relaunching a runtime-replaced workflow", () => {
 		const terminalStates = ["complete", "failed", "partial", "paused", "stopped", "rejected"];
 		// SAFETY: the executor and runner write these status.json files from AsyncStatus values.
@@ -3696,6 +3742,9 @@ Answer only from the supplied synthetic text.
 				const localPath = path.join(childDir, localResultDir);
 				assert.deepEqual(fs.existsSync(localPath) ? fs.readdirSync(localPath, { recursive: true }).filter((entry) => String(entry).endsWith(".json")) : [], []);
 			}
+			// The launched runner is still running in childDir. On Windows cmd.exe keeps its log files open, without
+			// delete sharing, until the runner exits, so the folder can be removed only after that.
+			await waitForAsyncEvent(runId, "subagent.run.process_terminal", 30_000);
 		} finally {
 			t.mock.restoreAll();
 			syncBuiltinESMExports();

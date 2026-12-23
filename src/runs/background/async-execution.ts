@@ -7,7 +7,7 @@ import * as nodeModule from "node:module";
 import * as hostSdk from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { ParentProviderRegistry } from "../shared/child-session.ts";
-import { agentRunDescription, discoverAgents, formatUnknownAgentError, unknownAgentDiagnosticContext, type AgentConfig, type UnknownAgentDiagnosticContext } from "../../agents/agents.ts";
+import { agentRunDescription, discoverAgents, formatUnknownAgentError, unknownAgentDiagnosticContext, type AgentConfig, type SubagentWorktreeSetupSettings, type UnknownAgentDiagnosticContext } from "../../agents/agents.ts";
 import { createAtomicJsonWriter, writePrivateAtomicJson } from "../../shared/atomic-json.ts";
 import { childCacheRetentionEnv } from "../../shared/child-cache-retention.ts";
 import { buildEffectiveSystemPrompt } from "../shared/effective-system-prompt.ts";
@@ -27,7 +27,7 @@ import { JITI_ALIAS_ENV, resolveHostPeerAliases } from "./runner-aliases.ts";
 import { preflightLaunchCwd } from "../shared/launch-cwd.ts";
 import { resolveNodeExecutable } from "../../shared/node-executable.ts";
 import { resolveRuntimeModulePath } from "../../shared/runtime-module-path.ts";
-import { backgroundProcessOptions } from "../shared/background-process-options.ts";
+import { backgroundProcessOptions, findWindowsExecutable, WINDOWS_RUNNER_CWD_ENV, windowsRunnerCommand } from "../shared/background-process-options.ts";
 import { normalizeSkillInput, resolveSkillsWithFallback } from "../../agents/skills.ts";
 import { PI_CODING_AGENT_PACKAGE_ROOT_ENV, PROMPT_REDACTED, resolveChildCwd } from "../../shared/utils.ts";
 import { formatModelConfigurationSource, resolveEffectiveSubagentModel, resolveModelOrigin, resolveModelSelection, resolveSubagentModelOverride, type AvailableModelInfo, type KnownProviders, type ModelOrigin, type ParentModel } from "../shared/model-resolution.ts";
@@ -96,7 +96,6 @@ import { omitGitRoutingEnv } from "../shared/git-environment.ts";
 import { assertWorkflowLaneKey, normalizeWorkflowLaneMetadata } from "../shared/lane-metadata.ts";
 import { recoveryDescriptorPath } from "../shared/run-launch-folder.ts";
 import { assertRequiredChildExtensionsAdmitted, resolveRequiredChildExtensions, writeRetainedRequiredChildExtensions, type RequiredChildExtensionSnapshot } from "../../shared/required-child-extensions.ts";
-import { waitCall } from "../../shared/wait-call.ts";
 import { toolCall } from "../../shared/tool-call.ts";
 
 const require = nodeModule.createRequire(import.meta.url);
@@ -212,7 +211,7 @@ function parentExtensionProviderForChild(ctx: AsyncExecutionContext, disableAmbi
 
 export const DEFAULT_ASYNC_TIMEOUT_MS = 30 * 60 * 1000;
 
-interface AsyncChainParams {
+interface AsyncChainParams extends SubagentWorktreeSetupSettings {
 	chain: ChainStep[];
 	task?: string;
 	/** Raw caller-facing goal used only by the started event. */
@@ -241,8 +240,6 @@ interface AsyncChainParams {
 	progressDir?: string;
 	dynamicFanoutMaxItems?: number;
 	maxSubagentDepth: number;
-	worktreeSetupHook?: string;
-	worktreeSetupHookTimeoutMs?: number;
 	worktreeBaseDir?: string;
 	baseRef?: string;
 	worktreeProvider?: import("../../shared/types.ts").WorktreeProvider;
@@ -276,7 +273,7 @@ interface AsyncChainParams {
 	configTimeoutMs?: number;
 }
 
-interface AsyncSingleParams {
+interface AsyncSingleParams extends SubagentWorktreeSetupSettings {
 	/** Originating executor invocation, distinct from the async run id. */
 	toolCallId?: string;
 	agent: string;
@@ -321,8 +318,6 @@ interface AsyncSingleParams {
 	thinkingOverride?: AgentConfig["thinking"];
 	availableModels?: AvailableModelInfo[];
 	maxSubagentDepth: number;
-	worktreeSetupHook?: string;
-	worktreeSetupHookTimeoutMs?: number;
 	worktreeBaseDir?: string;
 	baseRef?: string;
 	worktreeProvider?: import("../../shared/types.ts").WorktreeProvider;
@@ -438,14 +433,76 @@ export function formatAsyncStartedMessage(headline: string, interactive: boolean
 			`One-shot check: ${toolCall("subagent_status", { id: "..." })}.`,
 		]
 		: [
-			`Detached non-interactive run: Pi auto-drains current-session subagent work at agent_end. Do not run sleep timers or polling loops. Use ${waitCall()} only when this turn needs the result, and ${toolCall("subagent_status", { id: "..." })} for a one-shot check.`,
+			`Detached non-interactive run: Pi auto-drains current-session subagent work at agent_end. Do not run sleep timers or polling loops. Use ${toolCall("subagent_wait")} only when this turn needs the result, and ${toolCall("subagent_status", { id: "..." })} for a one-shot check.`,
 		];
 	return [headline, "", ...guidance].join("\n");
 }
 
-/** Check whether detached async execution has a supported runtime. */
+/** Whether detached async execution has a supported runner runtime; host package and peer readiness are checked by resolveAsyncRunnerPreflight. */
 export function isAsyncAvailable(): boolean {
-	return resolveStandalonePiExecutable({ hostSdk }) !== undefined || supportsNativeRunner(resolveNodeExecutable()) || jitiCliPath !== undefined;
+	const runner = asyncRunnerSourcePath();
+	return fs.existsSync(runner) && (
+		resolveStandalonePiExecutable({ hostSdk }) !== undefined
+		|| path.extname(runner) === ".js"
+		|| supportsNativeRunner(resolveNodeExecutable())
+		|| jitiCliPath !== undefined
+	);
+}
+
+interface AsyncRunnerPreflight {
+	binaryHost: string | undefined;
+	command: string;
+	nativeRunnerSupported: boolean;
+	runner: string;
+	runnerIsJavaScript: boolean;
+	bootstrap: string;
+	hostPeerAliases: ReturnType<typeof resolveHostPeerAliases>;
+}
+
+/** Resolve the host/runtime prerequisites a detached runner launch needs; read-only so doctor can call it. */
+export function resolveAsyncRunnerPreflight(): AsyncRunnerPreflight | { error: string } {
+	// A standalone host exposes its SDK only through Pi's extension loader.
+	const binaryHost = resolveStandalonePiExecutable({ hostSdk });
+	if (!binaryHost && "error" in piPackageSelection) {
+		return { error: piPackageSelection.error instanceof Error ? piPackageSelection.error.message : String(piPackageSelection.error) };
+	}
+	const command = binaryHost ?? resolveNodeExecutable();
+	const nativeRunnerSupported = !binaryHost && supportsNativeRunner(command);
+	const runner = asyncRunnerSourcePath();
+	const runnerIsJavaScript = path.extname(runner) === ".js";
+	const bootstrap = resolveRuntimeModulePath(path.dirname(runner), "binary-bootstrap");
+	if (binaryHost && !fs.existsSync(bootstrap)) return { error: `Background runner bootstrap not found: ${bootstrap}` };
+	if (!fs.existsSync(runner)) return { error: `Background runner source not found: ${runner}` };
+	if (!binaryHost && !runnerIsJavaScript && !nativeRunnerSupported && !jitiCliPath) {
+		return { error: sourceUnderNodeModules()
+			? "Background runner source is installed under node_modules, so upstream jiti is required for TypeScript execution."
+			: "Background runner requires enabled native TypeScript with synchronous module hooks, or installed upstream jiti for TypeScript execution." };
+	}
+	if (!binaryHost && !piPackageRoot) {
+		// Loaded after an upgrade deleted the install Pi started from: no root resolves, and only a restart finds the new one.
+		const started = process.argv[1];
+		if (started && !fs.existsSync(started)) {
+			return { error: `Background children require the host npm package (${PI_CODING_AGENT_PACKAGE}), but ${started}, which Pi started from, no longer exists (was Pi upgraded or removed while it was running?); restart Pi.` };
+		}
+		return { error: `Background children require a supported standalone Pi host or the installed npm package (${PI_CODING_AGENT_PACKAGE}); neither is available.` };
+	}
+	// The root is resolved once at load, so an upgrade that removes it mid-session must not read as missing peers.
+	if (!binaryHost && piPackageRoot && !fs.existsSync(piPackageRoot)) {
+		const fix = process.env[PI_CODING_AGENT_PACKAGE_ROOT_ENV]?.trim() === piPackageRoot
+			? `${PI_CODING_AGENT_PACKAGE_ROOT_ENV} names it; point it at the current Pi install or unset it, then restart Pi`
+			: "restart Pi";
+		return { error: `Background children require the host npm package (${PI_CODING_AGENT_PACKAGE}), but its directory ${piPackageRoot} no longer exists; ${fix}.` };
+	}
+	let hostPeerAliases: ReturnType<typeof resolveHostPeerAliases>;
+	try {
+		hostPeerAliases = !binaryHost && piPackageRoot ? resolveHostPeerAliases(piPackageRoot) : { aliases: {}, missing: [] };
+	} catch (error) {
+		return { error: error instanceof Error ? error.message : String(error) };
+	}
+	if (hostPeerAliases.missing.length > 0) {
+		return { error: `Background children require the host npm package (${PI_CODING_AGENT_PACKAGE}) with its dependencies; ${piPackageRoot} does not provide ${hostPeerAliases.missing.join(", ")}.` };
+	}
+	return { binaryHost, command, nativeRunnerSupported, runner, runnerIsJavaScript, bootstrap, hostPeerAliases };
 }
 
 export function resolveAsyncRunnerLogPaths(cfg: object): { stdoutPath: string; stderrPath: string } | undefined {
@@ -469,6 +526,7 @@ function closeFd(fd: number | undefined): void {
 }
 
 const RUNNER_STARTUP_TIMEOUT_MS = 10_000;
+const RUNNER_SPAWN_FAILURE_TIMEOUT_MS = 1_000;
 type RunnerStartupState = "ready" | "acknowledged" | "confirmed" | "identified";
 
 type RunnerStartupWaitResult =
@@ -565,6 +623,16 @@ function terminateRunnerBeforeProceed(pid: number): boolean {
 		while (runnerIsAlive(pid) && Date.now() < deadline) waitForStartupIntervalSync();
 	}
 	return !runnerIsAlive(pid);
+}
+
+/** Ends the cmd.exe that starts a Windows runner (windowsRunnerCommand) and everything under it. */
+function terminateWindowsRunnerTree(wrapperPid: number, wrapperExited: boolean): boolean {
+	// After Pi has seen the exit, Windows may give the pid to another process.
+	if (wrapperExited) return true;
+	spawnSync("taskkill", ["/PID", String(wrapperPid), "/T", "/F"], { stdio: "ignore", windowsHide: true, timeout: 5_000 });
+	const deadline = Date.now() + 1000;
+	while (runnerIsAlive(wrapperPid) && Date.now() < deadline) waitForStartupIntervalSync();
+	return !runnerIsAlive(wrapperPid);
 }
 
 function parentPid(pid: number): number | undefined {
@@ -720,39 +788,9 @@ function spawnRunner(cfg: object, suffix: string, cwd: string, initialStatus: Om
 		: (isDynamicRunnerGroup(step) ? step.parallel.parentSessionId : step.parentSessionId) !== launchParentSessionId);
 	if (inconsistentParent) return { error: "Background runner steps have inconsistent parent session identities." };
 
-	// A standalone host exposes its SDK only through Pi's extension loader.
-	const binaryHost = resolveStandalonePiExecutable({ hostSdk });
-	if (!binaryHost && "error" in piPackageSelection) throw piPackageSelection.error;
-	const command = binaryHost ?? resolveNodeExecutable();
-	const nativeRunnerSupported = !binaryHost && supportsNativeRunner(command);
-	const runner = asyncRunnerSourcePath();
-	const runnerIsJavaScript = path.extname(runner) === ".js";
-	const bootstrap = resolveRuntimeModulePath(path.dirname(runner), "binary-bootstrap");
-	if (binaryHost && !fs.existsSync(bootstrap)) return { error: `Background runner bootstrap not found: ${bootstrap}` };
-	if (!binaryHost && !runnerIsJavaScript && !nativeRunnerSupported && !jitiCliPath) {
-		return { error: sourceUnderNodeModules()
-			? "Background runner source is installed under node_modules, so upstream jiti is required for TypeScript execution."
-			: "Background runner requires enabled native TypeScript with synchronous module hooks, or installed upstream jiti for TypeScript execution." };
-	}
-	if (!binaryHost && !piPackageRoot) {
-		// Loaded after an upgrade deleted the install Pi started from: no root resolves, and only a restart finds the new one.
-		const started = process.argv[1];
-		if (started && !fs.existsSync(started)) {
-			return { error: `Background children require the host npm package (${PI_CODING_AGENT_PACKAGE}), but ${started}, which Pi started from, no longer exists (was Pi upgraded or removed while it was running?); restart Pi.` };
-		}
-		return { error: `Background children require a supported standalone Pi host or the installed npm package (${PI_CODING_AGENT_PACKAGE}); neither is available.` };
-	}
-	// The root is resolved once at load, so an upgrade that removes it mid-session must not read as missing peers.
-	if (!binaryHost && piPackageRoot && !fs.existsSync(piPackageRoot)) {
-		const fix = process.env[PI_CODING_AGENT_PACKAGE_ROOT_ENV]?.trim() === piPackageRoot
-			? `${PI_CODING_AGENT_PACKAGE_ROOT_ENV} names it; point it at the current Pi install or unset it, then restart Pi`
-			: "restart Pi";
-		return { error: `Background children require the host npm package (${PI_CODING_AGENT_PACKAGE}), but its directory ${piPackageRoot} no longer exists; ${fix}.` };
-	}
-	const hostPeerAliases = !binaryHost && piPackageRoot ? resolveHostPeerAliases(piPackageRoot) : { aliases: {}, missing: [] };
-	if (hostPeerAliases.missing.length > 0) {
-		return { error: `Background children require the host npm package (${PI_CODING_AGENT_PACKAGE}) with its dependencies; ${piPackageRoot} does not provide ${hostPeerAliases.missing.join(", ")}.` };
-	}
+	const preflight = resolveAsyncRunnerPreflight();
+	if ("error" in preflight) return { error: preflight.error };
+	const { binaryHost, command, nativeRunnerSupported, runner, runnerIsJavaScript, bootstrap, hostPeerAliases } = preflight;
 
 	fs.mkdirSync(TEMP_ROOT_DIR, { recursive: true });
 	const cfgPath = getAsyncConfigPath(suffix);
@@ -764,6 +802,11 @@ function spawnRunner(cfg: object, suffix: string, cwd: string, initialStatus: Om
 	// its own identity before it is allowed to proceed.
 	const launcher = (cfg as { launcher?: RunnerLauncher }).launcher;
 	const bootId = launcher ? undefined : currentBootId();
+	// On Windows cmd.exe starts the runner (windowsRunnerCommand), so there too the spawned pid is only the wrapper's.
+	// Unlike a launcher, cmd.exe exits only when the runner does, so its close still proves the runner's exit.
+	// A launcher's argv is the user's own and is spawned as given, so a launcher run never goes through cmd.exe.
+	const viaCmd = process.platform === "win32" && !launcher;
+	const wrapped = launcher !== undefined || viaCmd;
 	const launchConfig = { ...cfg, runnerProcessInstanceId, ...(launchBarrierToken ? { launchBarrierToken } : {}), ...(bootId ? { bootId } : {}) };
 	writePrivateAtomicJson(cfgPath, launchConfig);
 	const launchForStartup = launchConfig as typeof launchConfig & { asyncDir?: unknown; id?: unknown; sessionId?: unknown; completionOwnerId?: unknown; revivalLease?: unknown };
@@ -783,13 +826,16 @@ function spawnRunner(cfg: object, suffix: string, cwd: string, initialStatus: Om
 	if (startupAckPath) fs.rmSync(startupAckPath, { force: true });
 	if (startupConfirmPath) fs.rmSync(startupConfirmPath, { force: true });
 	if (startupProceedPath) fs.rmSync(startupProceedPath, { force: true });
-	const identityPath = launcher && launchBarrierToken && launchAsyncDir ? path.join(launchAsyncDir, "runner-startup.json") : undefined;
+	const identityPath = wrapped && launchBarrierToken && launchAsyncDir ? path.join(launchAsyncDir, "runner-startup.json") : undefined;
 	if (identityPath) fs.rmSync(identityPath, { force: true });
 	let runnerIdentity: { pid: number; pidNamespaceScope?: string } | undefined;
+	let wrapper: ChildProcess | undefined;
 	// Wrapper exit is not runner exit, so only a reported runner in this namespace may be signalled, and only
 	// inside the spawned launcher's process tree. Otherwise the runner exits when proceed never arrives.
-	const terminateBeforeProceed = (pid: number): boolean => !launcher
+	// cmd.exe on Windows waits for its runner, so ending cmd.exe's tree ends the runner, reported or not.
+	const terminateBeforeProceed = (pid: number): boolean => !wrapped
 		? terminateRunnerBeforeProceed(pid)
+		: !launcher ? terminateWindowsRunnerTree(pid, wrapper !== undefined && (wrapper.exitCode !== null || wrapper.signalCode !== null))
 		: runnerIdentity !== undefined && runnerIdentity.pidNamespaceScope === currentPidNamespaceScope()
 			&& isInProcessTree(runnerIdentity.pid, pid) && terminateRunnerBeforeProceed(runnerIdentity.pid);
 	const adoptRunnerIdentity = (pid: unknown, pidNamespaceScope: unknown): string | undefined => {
@@ -797,7 +843,8 @@ function spawnRunner(cfg: object, suffix: string, cwd: string, initialStatus: Om
 		runnerIdentity = { pid, ...(typeof pidNamespaceScope === "string" ? { pidNamespaceScope } : {}) };
 		try {
 			const status = JSON.parse(fs.readFileSync(initialStatusPath, "utf-8")) as AsyncStatus;
-			writePrivateAtomicJson(initialStatusPath, { ...status, pid, ...(runnerIdentity.pidNamespaceScope !== undefined ? { pidNamespaceScope: runnerIdentity.pidNamespaceScope } : {}) });
+			// Only a runner on Pi's own machine has a boot id: one cmd.exe started on Windows, never one behind a launcher.
+			writePrivateAtomicJson(initialStatusPath, { ...status, pid, ...(runnerIdentity.pidNamespaceScope !== undefined ? { pidNamespaceScope: runnerIdentity.pidNamespaceScope } : {}), ...(bootId ? { bootId } : {}) });
 			return undefined;
 		} catch (error) {
 			return `Failed to record async runner identity: ${error instanceof Error ? error.message : String(error)}`;
@@ -810,8 +857,10 @@ function spawnRunner(cfg: object, suffix: string, cwd: string, initialStatus: Om
 	try {
 		if (logPaths) {
 			fs.mkdirSync(path.dirname(logPaths.stdoutPath), { recursive: true });
-			stdoutFd = fs.openSync(logPaths.stdoutPath, "a");
-			stderrFd = fs.openSync(logPaths.stderrPath, "a");
+			if (!viaCmd) {
+				stdoutFd = fs.openSync(logPaths.stdoutPath, "a");
+				stderrFd = fs.openSync(logPaths.stderrPath, "a");
+			}
 		}
 		// Short-circuit native peer aliases so Pi's loader and generated factories preserve filesystem resolution semantics.
 		const preload = Object.keys(hostPeerAliases.aliases).length > 0
@@ -836,14 +885,33 @@ function spawnRunner(cfg: object, suffix: string, cwd: string, initialStatus: Om
 		};
 		if (launchParentSessionId === undefined) delete runnerEnv[SUBAGENT_PARENT_SESSION_ENV];
 		else runnerEnv[SUBAGENT_PARENT_SESSION_ENV] = launchParentSessionId;
-		const [spawnCommand, ...spawnArgs] = launcher ? [...launcher.argv, command, ...args] : [command, ...args];
+		const argv = launcher ? [...launcher.argv, command, ...args] : [command, ...args];
+		let windows: ReturnType<typeof windowsRunnerCommand> | undefined;
+		if (viaCmd) {
+			const executable = findWindowsExecutable(command, runnerEnv, cwd);
+			if (!executable) return { error: `async runner failed to spawn for cwd: ${cwd}: spawn ${command} ENOENT` };
+			windows = windowsRunnerCommand([executable, ...args], logPaths, runnerEnv);
+		}
+		const [spawnCommand, ...spawnArgs] = windows ? [windows.command, ...windows.args] : argv;
+		// cmd.exe cannot start in a UNC folder, so it starts in a local one and the runner moves (enterWindowsRunnerCwd).
+		const uncCwd = windows !== undefined && cwd.startsWith("\\\\");
 		const proc = spawn(spawnCommand!, spawnArgs, {
-			cwd,
+			cwd: uncCwd ? TEMP_ROOT_DIR : cwd,
 			...backgroundProcessOptions(),
 			stdio: ["ignore", stdoutFd ?? "ignore", stderrFd ?? "ignore"],
-			env: runnerEnv,
+			env: windows ? { ...windows.env, ...(uncCwd ? { [WINDOWS_RUNNER_CWD_ENV]: cwd } : {}) } : runnerEnv,
+			...(windows ? { windowsVerbatimArguments: true } : {}),
 		});
+		wrapper = proc;
 		let observedProcessExit: { exitCode: number | null; signal: NodeJS.Signals | null } | undefined;
+		let spawnFailure: NodeJS.ErrnoException | undefined;
+		const spawnFailureObserved = new Promise<NodeJS.ErrnoException>((resolve) => {
+			proc.on("error", (error) => {
+				spawnFailure = error as NodeJS.ErrnoException;
+				console.error(`[pi-subagents] async spawn failed: ${error.message}`);
+				resolve(spawnFailure);
+			});
+		});
 		proc.once("exit", (exitCode, signal) => { observedProcessExit = { exitCode, signal }; });
 		const processClosed = new Promise<{ exitCode: number | null; signal: NodeJS.Signals | null }>((resolve) => {
 			proc.once("close", (exitCode, signal) => {
@@ -853,9 +921,6 @@ function spawnRunner(cfg: object, suffix: string, cwd: string, initialStatus: Om
 		});
 		closeFd(stdoutFd);
 		closeFd(stderrFd);
-		proc.on("error", (error) => {
-			console.error(`[pi-subagents] async spawn failed: ${error.message}`);
-		});
 		proc.once("close", (exitCode, signal) => {
 			const finalize = () => {
 				const launch = launchConfig as { asyncDir?: unknown; id?: unknown; nestedRoute?: NestedRouteInfo; nestedSelf?: { parentRunId: string; parentStepIndex?: number; depth: number; path?: Array<{ runId: string; stepIndex?: number; agent?: string }> } };
@@ -918,16 +983,37 @@ function spawnRunner(cfg: object, suffix: string, cwd: string, initialStatus: Om
 			}
 			onProcessTerminal?.(persisted);
 			};
-			if (startupPath) setImmediate(finalize);
+			if (startupPath || typeof proc.pid !== "number") setImmediate(finalize);
 			else finalize();
 		});
 		if (typeof proc.pid !== "number") {
-			return { error: `async runner did not produce a pid for cwd: ${cwd}` };
+			let failureTimer: NodeJS.Timeout | undefined;
+			const failureTimeout = new Promise<undefined>((resolve) => {
+				failureTimer = setTimeout(() => resolve(undefined), RUNNER_SPAWN_FAILURE_TIMEOUT_MS);
+			});
+			return Promise.race([
+				spawnFailureObserved.then((error) => ({ error })),
+				processClosed.then((exit) => ({ exit })),
+				failureTimeout,
+			]).then((outcome) => {
+				if (failureTimer) clearTimeout(failureTimer);
+				const error = outcome && "error" in outcome ? outcome.error : spawnFailure;
+				if (error) {
+					const detail = error.code && !error.message.includes(error.code)
+						? `${error.code}: ${error.message}`
+						: error.message || error.code || "unknown spawn error";
+					return { error: `async runner failed to spawn for cwd: ${cwd}: ${detail}` };
+				}
+				if (outcome && "exit" in outcome) {
+					return { error: `async runner exited before producing a pid for cwd: ${cwd} (exit code ${outcome.exit.exitCode ?? "unknown"}, signal ${outcome.exit.signal ?? "none"})` };
+				}
+				return { error: `async runner did not produce a pid for cwd: ${cwd}` };
+			});
 		}
 		try {
 			writePrivateAtomicJson(initialStatusPath, {
 				...initialStatus,
-				...(launcher ? {} : { pid: proc.pid, pidNamespaceScope: currentPidNamespaceScope(), ...(bootId ? { bootId } : {}) }),
+				...(wrapped ? {} : { pid: proc.pid, pidNamespaceScope: currentPidNamespaceScope(), ...(bootId ? { bootId } : {}) }),
 				processTerminal: { version: 1, state: "pending", runId: initialStatus.runId, runnerProcessInstanceId },
 			});
 			// Aggregate waits must see the launch before the runner's first status update.
@@ -988,8 +1074,8 @@ function spawnRunner(cfg: object, suffix: string, cwd: string, initialStatus: Om
 			const persistStartupFailure = (message: string) => {
 				if (launchAsyncDir) persistPreProceedStartupFailure(launchAsyncDir, launchRunId, runnerProcessInstanceId, launchSessionId, launchCompletionOwnerId, message);
 			};
-			const handshake = completeRunnerStartupHandshake(startupPath, startupAckPath, startupConfirmPath, startupProceedPath, proc, processClosed, () => observedProcessExit ?? (proc.exitCode !== null || proc.signalCode !== null ? { exitCode: proc.exitCode, signal: proc.signalCode } : undefined), runnerProcessInstanceId, persistStartupFailure, launcher ? { adopt: adoptRunnerIdentity, terminate: () => terminateBeforeProceed(proc.pid!) } : undefined);
-			if (!launcher) return handshake;
+			const handshake = completeRunnerStartupHandshake(startupPath, startupAckPath, startupConfirmPath, startupProceedPath, proc, processClosed, () => observedProcessExit ?? (proc.exitCode !== null || proc.signalCode !== null ? { exitCode: proc.exitCode, signal: proc.signalCode } : undefined), runnerProcessInstanceId, persistStartupFailure, wrapped ? { adopt: adoptRunnerIdentity, terminate: () => terminateBeforeProceed(proc.pid!) } : undefined);
+			if (!wrapped) return handshake;
 			return handshake.then(({ pid: _wrapperPid, ...result }) => ({ ...result, ...(runnerIdentity ? { pid: runnerIdentity.pid } : {}) }));
 		}
 		return { pid: proc.pid, runnerProcessInstanceId };
@@ -1539,6 +1625,7 @@ export function executeAsyncChain(
 		maxSubagentDepth,
 		worktreeSetupHook,
 		worktreeSetupHookTimeoutMs,
+		worktreeSetupHookFromProject,
 		worktreeBaseDir,
 		baseRef,
 		worktreeProvider,
@@ -1691,6 +1778,7 @@ export function executeAsyncChain(
 				projectTrusted: ctx.projectTrusted,
 				worktreeSetupHook,
 				worktreeSetupHookTimeoutMs,
+				worktreeSetupHookFromProject,
 				worktreeBaseDir,
 				baseRef,
 				worktreeProvider,
@@ -1896,6 +1984,7 @@ export function executeAsyncSingle(
 		maxSubagentDepth,
 		worktreeSetupHook,
 		worktreeSetupHookTimeoutMs,
+		worktreeSetupHookFromProject,
 		worktreeBaseDir,
 		baseRef,
 		worktreeProvider,
@@ -2243,6 +2332,7 @@ export function executeAsyncSingle(
 		...(requiredLauncher ? { requiredLauncher } : {}),
 		...(deadlineAt !== undefined ? { absoluteDeadlineAt: deadlineAt } : {}),
 		...(resolvedToolBudget.budget ? { initialToolBudget: resolvedToolBudget.budget } : {}),
+		...(params.usageBudget ? { usageBudget: params.usageBudget } : {}),
 		maxSubagentDepth: resolveChildMaxSubagentDepth(maxSubagentDepth, recoveryAgentConfig.maxSubagentDepth),
 		...(maxOutput ? { maxOutput } : {}),
 		share: shareEnabled,
@@ -2289,7 +2379,7 @@ export function executeAsyncSingle(
 						requestedCwd: machine?.cwd ?? params.requestedCwd ?? runnerCwd,
 						model: selectedModel,
 						...(contextLimit !== undefined ? { contextLimit } : {}),
-						...(params.fast ?? agentConfig.fast ? { fast: params.fast ?? agentConfig.fast } : {}),
+						...(fast !== undefined ? { fast } : {}),
 						thinking: resolveEffectiveThinking(selectedModel, effectiveThinking),
 						...(thinkingCeiling ? { thinkingCeiling } : {}),
 						...(parentExtensionProvider ? { parentExtensionProvider } : {}),
@@ -2358,6 +2448,7 @@ export function executeAsyncSingle(
 				inheritedChildRuntime: inheritedChildRuntime(ctx.childRuntime),
 				worktreeSetupHook,
 				worktreeSetupHookTimeoutMs,
+				worktreeSetupHookFromProject,
 				worktreeBaseDir,
 				baseRef,
 				worktreeProvider,

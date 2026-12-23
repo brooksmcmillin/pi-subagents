@@ -896,6 +896,7 @@ export interface SteeringRecoveryDescriptor {
 	absoluteDeadlineAt?: number;
 	initialToolBudget?: ResolvedToolBudget;
 	maxSubagentDepth: number;
+	usageBudget?: UsageBudgetConfig;
 	maxOutput?: MaxOutputConfig;
 	capabilityCeiling?: ResolvedSubagentCapabilityCeiling;
 	launchResolvedExtensions?: LaunchResolvedChildExtensions;
@@ -1457,6 +1458,7 @@ export interface AgentCapabilityRow {
 export interface Details {
 	/** An immutable amendment, never a replacement source-run result. */
 	reportCorrection?: import("../runs/shared/report-correction.ts").ReportCorrection;
+	agentCapabilities?: AgentCapabilitiesSnapshot;
 	commands?: import("../runs/shared/child-commands.ts").ChildCommandSnapshot[];
 	mode: SubagentResultMode | "management";
 	workflowReceiptPath?: string;
@@ -1522,7 +1524,6 @@ export interface Details {
 	runFanoutBudget?: RunFanoutBudgetSnapshot;
 	runFanoutRejection?: RunFanoutRejection;
 	activeAsyncCapacity?: ActiveAsyncCapacitySnapshot;
-	agentCapabilities?: AgentCapabilitiesSnapshot;
 	capabilityCeiling?: ResolvedSubagentCapabilityCeiling;
 	capabilityAudit?: SubagentCapabilityAudit;
 	parallelHandoff?: ParallelHandoffReference;
@@ -2758,7 +2759,8 @@ export interface ScheduledRunsConfig {
 export type FleetViewPlacement = "aboveEditor" | "belowEditor";
 export type AsyncWidgetLayout = "adaptive" | "rows";
 export type FastServiceTier = "priority" | "ultrafast";
-export type SessionSwitchAnswer = "take" | "leave" | "stay";
+export const SESSION_SWITCH_ANSWERS = ["take", "leave", "stay"] as const;
+export type SessionSwitchAnswer = typeof SESSION_SWITCH_ANSWERS[number];
 
 export const FLEET_KEYBINDING_ACTIONS = [
 	"close",
