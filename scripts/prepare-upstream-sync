@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if (( $# )); then
+  echo 'Usage: scripts/prepare-upstream-sync (fetches upstream main)' >&2
+  exit 2
+fi
+
+source "$(dirname "$0")/sync-git-env.sh"
+
+check_remote() {
+  local remote=$1 owner=$2 url
+  shift 2
+  url=$(git remote get-url --all "$@" "$remote")
+  case "${url%.git}" in
+    "git@github.com:$owner/pi-subagents"|"https://github.com/$owner/pi-subagents"|"ssh://git@github.com/$owner/pi-subagents") ;;
+    *) echo "Unexpected $remote URL; check git remote -v" >&2; exit 1 ;;
+  esac
+}
+check_remote origin brooksmcmillin
+check_remote origin brooksmcmillin --push
+check_remote upstream nicobailon
+
+for remote in origin upstream; do
+  git fetch --refmap= --no-tags --no-write-fetch-head "$remote" "refs/heads/main:refs/remotes/$remote/main"
+done
+fork=$(git rev-parse --verify refs/remotes/origin/main)
+tip=$(git rev-parse --verify refs/remotes/upstream/main)
+base=$(git merge-base "$fork" "$tip")
+printf 'Fork: %s\nUpstream: %s\nBase: %s\n' "$fork" "$tip" "$base"
+if [[ $base == "$tip" ]]; then
+  echo 'Already integrated.'
+  exit 0
+fi
+
+export LC_ALL=C
+paths=$(mktemp -d)
+trap 'rm -rf "$paths"' EXIT
+for side in "$fork" "$tip"; do
+  git diff --no-renames --name-only "$base" "$side" | sort > "$paths/$side"
+done
+echo 'Changed on both sides:'
+comm -12 "$paths/$fork" "$paths/$tip"
+echo 'Review-sensitive upstream paths:'
+# Match before Git quotes filenames for display.
+git -C "$(git rev-parse --show-toplevel)" diff --no-renames --name-only "$base" "$tip" -- \
+  .github/ .pi/ .npmrc AGENTS.md VISION.md agents/ prompts/ skills/ scripts/ \
+  src/extension/ install.mjs '*preload.mjs' ':(glob)**/package.json' \
+  ':(glob)**/package-lock.json' ':(glob)**/npm-shrinkwrap.json'
+
+short=${tip:0:12}
+root="$HOME/.worktrees/brooksmcmillin/pi-subagents/sync-$short"
+if [[ -e $root || -L $root ]]; then
+  echo "Path already exists: $root" >&2
+  exit 1
+fi
+git worktree add -b "sync/upstream-$short" "$root" "$fork"
+echo "Review in $root (if the merge conflicts, resolve there instead of rerunning)."
+git -C "$root" merge --no-ff --no-commit "$tip"

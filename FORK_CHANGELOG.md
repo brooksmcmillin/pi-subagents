@@ -4,4 +4,5 @@ Record fork-only changes here going forward. See [upstream release notes](CHANGE
 
 ## Unreleased
 
+- Add local helpers to prepare a pinned upstream merge, flag overlapping changes and run validation.
 - Document how to integrate upstream `main` and check fork-specific behavior before delivery.
