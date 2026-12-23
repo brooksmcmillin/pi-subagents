@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { writeAtomicJson } from "../../shared/atomic-json.ts";
-import { getSingleResultOutput, readStatus } from "../../shared/utils.ts";
+import { getSingleResultOutput, readStatus, usageHasValue } from "../../shared/utils.ts";
 import {
 	DIRS,
 	SUBAGENT_ASYNC_COMPLETE_EVENT,
@@ -42,9 +42,7 @@ export function promotePausedWorkflowIfSettled(status: AsyncStatus): AsyncStatus
 }
 
 function usageWithValue(usage: SingleResult["usage"] | undefined): SingleResult["usage"] | undefined {
-	return usage && (usage.input !== 0 || usage.output !== 0 || usage.cacheRead !== 0 || usage.cacheWrite !== 0 || usage.cost !== 0 || usage.turns !== 0)
-		? usage
-		: undefined;
+	return usage && usageHasValue(usage) ? usage : undefined;
 }
 
 function workflowResultChildren(status: AsyncStatus, childRunId: string, result: SingleResult, existingResults: unknown, receipt?: WorkflowReceipt): unknown {
@@ -65,6 +63,7 @@ function workflowResultChildren(status: AsyncStatus, childRunId: string, result:
 				outputState: output.trim() ? "present" : "absent",
 				detached: undefined,
 				...(usage ? { usage } : {}),
+				...(result.model ? { model: result.model } : {}),
 				...(outputReference ? { outputReference } : {}),
 				...(outputPathMapping ? { outputPathMapping } : {}),
 				...(result.interrupted || result.stopped ? { interrupted: true } : {}),
@@ -84,7 +83,7 @@ function workflowResultChildren(status: AsyncStatus, childRunId: string, result:
 		success: step.status === "completed" || step.status === "complete",
 		output: step.runId === childRunId ? output : "",
 		outputState: step.runId === childRunId && output.trim() ? "present" : "absent",
-		...(step.runId === childRunId ? { ...(usage ? { usage } : {}), ...(result.sessionFile ? { sessionFile: result.sessionFile } : {}) } : {}),
+		...(step.runId === childRunId ? { ...(usage ? { usage } : {}), ...(result.model ? { model: result.model } : {}), ...(result.sessionFile ? { sessionFile: result.sessionFile } : {}) } : {}),
 		...(step.runId === childRunId && outputReference ? { outputReference } : step.workflowKey && receipt?.entries[step.workflowKey]?.outputReference ? { outputReference: receipt.entries[step.workflowKey]!.outputReference } : {}),
 		...(step.runId === childRunId && outputPathMapping ? { outputPathMapping } : step.outputPathMapping ? { outputPathMapping: step.outputPathMapping } : {}),
 		...(step.interrupted ? { interrupted: true } : {}),

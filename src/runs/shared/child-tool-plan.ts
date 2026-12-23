@@ -22,7 +22,8 @@ import {
 } from "../../shared/types.ts";
 import { THINKING_LEVELS, type ModelInfo } from "../../shared/model-info.ts";
 import { getAgentDir } from "../../shared/utils.ts";
-import { isSubagentFrontName, isSubagentToolName, SUBAGENT_TOOL_NAMES } from "../../shared/subagent-tool-names.ts";
+import { isSubagentToolName, SUBAGENT_TOOL_NAMES } from "../../shared/tool-call.ts";
+import { isSubagentFrontName } from "../../shared/subagent-tool-names.ts";
 import { loadConfig } from "../../extension/config.ts";
 import { resolveRuntimeModulePath, RUNTIME_MODULE_EXTENSIONS } from "../../shared/runtime-module-path.ts";
 import type { PermissionRules } from "./permissions.ts";

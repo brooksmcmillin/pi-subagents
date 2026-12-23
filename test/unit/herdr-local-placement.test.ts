@@ -11,7 +11,7 @@ import { resolveMachinePlacement } from "../../src/runs/shared/herdr-machine.ts"
 import { localMachineAccess } from "../../src/runs/shared/local-machine-access.ts";
 import { HerdrPlacedRunOwner } from "../../src/runs/shared/herdr-pane-host.ts";
 import { HERDR_PI_MODE_ENV, HERDR_PI_RUN_ENV, HERDR_PI_RUNTIME_DIR_ENV } from "../../src/runs/shared/herdr-pi-protocol.ts";
-import { createHerdrPiSession, HerdrPiSession } from "../../src/runs/shared/herdr-placed-run.ts";
+import { createPlacedPiSession, HerdrPiSession } from "../../src/runs/shared/herdr-placed-run.ts";
 import { withHerdrPaneAllocationLock } from "../../src/runs/shared/placement-host.ts";
 import type { HerdrLocalMachineReference } from "../../src/shared/types.ts";
 import { getAgentDir } from "../../src/shared/utils.ts";
@@ -122,9 +122,9 @@ describe("Herdr placement on this machine (machine 'local' in Herdr)", { skip: p
 			handlers.get("session_start")?.({}, { sessionManager: { getSessionId: () => "native", getSessionFile: () => "/local/session" }, model: { provider: "p", id: "m" }, isIdle: () => true, hasPendingMessages: () => false });
 		};
 		const launch: ChildSessionLaunch = { cwd, machine, remoteResources: { agent: "worker", toolCeiling: ["read"] }, storage: { kind: "memory" }, extensionPaths: [], ambientExtensions: true, hooks: [], noSkills: true, noContextFiles: true, tools: ["read"], runtime: { ...runtime, runId: "run_herdrlocal01" } };
-		let child: Awaited<ReturnType<typeof createHerdrPiSession>> | undefined;
+		let child: Awaited<ReturnType<typeof createPlacedPiSession>> | undefined;
 		try {
-			child = await createHerdrPiSession(launch);
+			child = await createPlacedPiSession(launch);
 			assert.ok(child instanceof HerdrPiSession);
 			const { runtimeDir: _runtimeDir, runId: _runId, agentName: _agentName, ...identity } = child.identity;
 			assert.deepEqual(identity, { machineId: "local", target: "local", session: null, workspaceId: "w1", tabId: "t1", paneId: "p1", terminalId: "term1", nativeSessionId: "native", cwd });
@@ -141,7 +141,7 @@ describe("Herdr placement on this machine (machine 'local' in Herdr)", { skip: p
 			}));
 		};
 		const launch: ChildSessionLaunch = { cwd, machine, remoteResources: { agent: "worker" }, storage: { kind: "memory" }, extensionPaths: [], ambientExtensions: true, hooks: [], noSkills: true, noContextFiles: true, tools: ["read"], runtime };
-		await assert.rejects(createHerdrPiSession(launch), /bridge version mismatch .*protocol 1, local .* protocol 2/u);
+		await assert.rejects(createPlacedPiSession(launch), /bridge version mismatch .*protocol 1, local .* protocol 2/u);
 		assert.equal(requests.some(({ method }) => method === "agent.prompt"), false);
 		assert.deepEqual(requests.filter(({ method }) => method === "pane.close").map(({ params }) => params.pane_id), ["p1"]);
 	});
@@ -159,7 +159,7 @@ describe("Herdr placement on this machine (machine 'local' in Herdr)", { skip: p
 		const launch: ChildSessionLaunch = { cwd, machine, model: "p/m:high", remoteResources: { agent: "worker", toolCeiling: ["read"] }, storage: { kind: "memory" }, extensionPaths: [], ambientExtensions: true, hooks: [], noSkills: true, noContextFiles: true, tools: ["read"], runtime: { ...runtime, runId: "run_herdrstrict01" } };
 		const restoreStrict = withEnv({ PI_SUBAGENT_STRICT_THINKING: "1" });
 		try {
-			await assert.rejects(createHerdrPiSession(launch), /Remote Pi model 'p\/m:high' ran at thinking level 'medium'/u);
+			await assert.rejects(createPlacedPiSession(launch), /Remote Pi model 'p\/m:high' ran at thinking level 'medium'/u);
 			assert.deepEqual(requests.filter((request) => request.method === "pane.close").map((request) => request.params.pane_id), ["p1"]);
 		} finally { restoreStrict(); handlers.get("session_shutdown")?.(); restorePane(); }
 	});
@@ -178,12 +178,12 @@ describe("Herdr placement on this machine (machine 'local' in Herdr)", { skip: p
 		};
 		const launch: ChildSessionLaunch = { cwd, machine, remoteResources: { agent: "worker" }, storage: { kind: "memory" }, extensionPaths: [], ambientExtensions: true, hooks: [], noSkills: true, noContextFiles: true, excludeTools: ["ed*", "ask_*"], runtime: { ...runtime, runId: "run_herdrexclude01" } };
 		try {
-			await assert.rejects(createHerdrPiSession(launch), /Remote Pi activated excluded tools: edit\./u);
+			await assert.rejects(createPlacedPiSession(launch), /Remote Pi activated excluded tools: edit\./u);
 			const started = JSON.stringify(requests.find((request) => request.method === "agent.start")?.params);
 			assert.match(started, /"--exclude-tools","ed\*,ask_\*"/u);
 			assert.deepEqual(requests.filter((request) => request.method === "pane.close").map((request) => request.params.pane_id), ["p1"]);
 		} finally { handlers.get("session_shutdown")?.(); restorePane(); }
-		await assert.rejects(createHerdrPiSession({ ...launch, excludeTools: ["edit; rm -rf /"] }), /bounded tool exclusion names/u);
+		await assert.rejects(createPlacedPiSession({ ...launch, excludeTools: ["edit; rm -rf /"] }), /bounded tool exclusion names/u);
 	});
 
 	it("places a read-only agent that excludes tools and lists none, when its Pi honors --exclude-tools", async () => {
@@ -202,9 +202,9 @@ describe("Herdr placement on this machine (machine 'local' in Herdr)", { skip: p
 			handlers.get("session_start")?.({}, { sessionManager: { getSessionId: () => "native", getSessionFile: () => "/local/session" }, model: { provider: "p", id: "m" }, isIdle: () => true, hasPendingMessages: () => false });
 		};
 		const launch: ChildSessionLaunch = { cwd, machine, remoteResources: { agent: "reader-3518" }, storage: { kind: "memory" }, extensionPaths: [], ambientExtensions: true, hooks: [], noSkills: true, noContextFiles: true, excludeTools: ["edit", "ask_*"], runtime: { ...runtime, runId: "run_herdrreader01" } };
-		let child: Awaited<ReturnType<typeof createHerdrPiSession>> | undefined;
+		let child: Awaited<ReturnType<typeof createPlacedPiSession>> | undefined;
 		try {
-			child = await createHerdrPiSession(launch);
+			child = await createPlacedPiSession(launch);
 			assert.ok(child instanceof HerdrPiSession);
 			assert.deepEqual(child.requestedTools, ["read", "grep"]);
 		} finally { await child?.dispose(); handlers.get("session_shutdown")?.(); restorePane(); fs.rmSync(agentFile, { force: true }); }

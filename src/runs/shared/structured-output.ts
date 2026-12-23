@@ -476,7 +476,7 @@ export function validateStructuredOutputValue(schema: JsonSchemaObject, value: u
 	return { status: "invalid", message: utf8Prefix(message.replace(/[\u0000-\u001f\u007f]/g, ""), MAX_STRUCTURED_OUTPUT_REJECTION_ERROR_BYTES) };
 }
 
-export async function readStructuredOutput(runtime: StructuredOutputRuntime): Promise<{ value?: unknown; error?: string }> {
+export function readStructuredOutput(runtime: StructuredOutputRuntime): { value?: unknown; error?: string } {
 	if (!fs.existsSync(runtime.outputPath)) {
 		return { error: MISSING_STRUCTURED_OUTPUT_CALL_ERROR };
 	}

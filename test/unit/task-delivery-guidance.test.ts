@@ -40,11 +40,10 @@ test("compact route is discoverable without unconditional broad reference loadin
 });
 
 test("packaged council and delivery recipes use the typed tools and validate before launch", () => {
-	for (const file of ["prompts/council.md", "skills/council-mode/SKILL.md"]) {
-		const text = read(file);
-		assert.match(text, /subagent_agents\(\{ search: "council-", capabilities: true \}\)/);
-		assert.match(text, /subagent_workflow\(\{[^}]+validate: true[^}]*\}\)[\s\S]*?subagent_workflow\(\{[^}]+async: true/);
-	}
+	assert.match(read("skills/council-mode/SKILL.md"), /\.\.\/\.\.\/prompts\/council\.md/);
+	const council = read("prompts/council.md");
+	assert.match(council, /subagent_agents\(\{ search: "council-", capabilities: true \}\)/);
+	assert.match(council, /subagent_workflow\(\{[^}]+validate: true[^}]*\}\)[\s\S]*?subagent_workflow\(\{[^}]+async: true/);
 	assert.match(recipe, /subagent_agents\(\{ capabilities: true, cwd: CWD, agentScope: SCOPE \}\)/);
 	assert.match(recipe, /subagent_workflow\(\{ async: true, cwd: CWD, script, options: \{ agentScope: SCOPE/);
 });

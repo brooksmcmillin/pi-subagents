@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
+import { errorResult } from "../../extension/typed-tools.ts";
 import { writeAtomicJson } from "../../shared/atomic-json.ts";
 import { currentCompletionOwnerId } from "../../shared/completion-owner.ts";
 import { sessionReplacedAt } from "../../shared/session-succession.ts";
@@ -91,10 +92,6 @@ export function dismissRecoveredWorkflow(
 	};
 }
 
-function dismissError(text: string): AgentToolResult<Details> {
-	return { content: [{ type: "text", text }], isError: true, details: { mode: "management", results: [] } };
-}
-
 /** A stopped run, or one whose every child was stopped, cannot be resumed (resolveAsyncResumeTarget), so dismiss offers no resume. */
 export function stoppedRun(status: AsyncStatus | null | undefined): boolean {
 	if (!status) return false;
@@ -119,22 +116,22 @@ function ownsAsyncPaneForDismissal(currentSessionId: string | null, status: Asyn
 export async function dismissPlacedRunPane(state: Pick<SubagentState, "currentSessionId">, run: Extract<ResolvedSubagentRunId, { kind: "async" | "foreground" }>, foregroundLive: boolean): Promise<AgentToolResult<Details> | undefined> {
 	const runId = run.id;
 	let open: number;
-	try { open = openPlacedRunPanes({ sourceRunId: runId }).length; } catch (error) { return dismissError(`Cannot dismiss run '${runId}': ${error instanceof Error ? error.message : String(error)}`); }
+	try { open = openPlacedRunPanes({ sourceRunId: runId }).length; } catch (error) { return errorResult(`Cannot dismiss run '${runId}': ${error instanceof Error ? error.message : String(error)}`); }
 	if (open === 0) return undefined;
 	let status: AsyncStatus | null = null;
 	if (run.kind === "async") {
 		try { status = run.location.asyncDir ? readStatus(run.location.asyncDir) : null; }
-		catch (error) { return dismissError(`Cannot verify status for run '${runId}': ${error instanceof Error ? error.message : String(error)}`); }
-		if (!status || status.runId !== runId) return dismissError(`Cannot verify status for run '${runId}'; its pane was not closed.`);
-		if (!ownsAsyncPaneForDismissal(state.currentSessionId, status)) return dismissError(`Run '${runId}' is not owned by the active session; its pane was not closed.`);
-		if (!["complete", "failed", "partial", "stopped", "rejected"].includes(status.state)) return dismissError(`Run '${runId}' has no verified terminal state (status: ${status.state}); its pane was not closed.`);
+		catch (error) { return errorResult(`Cannot verify status for run '${runId}': ${error instanceof Error ? error.message : String(error)}`); }
+		if (!status || status.runId !== runId) return errorResult(`Cannot verify status for run '${runId}'; its pane was not closed.`);
+		if (!ownsAsyncPaneForDismissal(state.currentSessionId, status)) return errorResult(`Run '${runId}' is not owned by the active session; its pane was not closed.`);
+		if (!["complete", "failed", "partial", "stopped", "rejected"].includes(status.state)) return errorResult(`Run '${runId}' has no verified terminal state (status: ${status.state}); its pane was not closed.`);
 	} else if (foregroundLive) {
-		return dismissError(`Run '${runId}' is still running; its pane closes when you stop it, or dismiss it once it finishes.`);
+		return errorResult(`Run '${runId}' is still running; its pane closes when you stop it, or dismiss it once it finishes.`);
 	}
 	let result: { closed: number; failures: string[] };
-	try { result = await closePlacedRunPanes({ sourceRunId: runId }); } catch (error) { return dismissError(`Cannot dismiss run '${runId}': ${error instanceof Error ? error.message : String(error)}`); }
+	try { result = await closePlacedRunPanes({ sourceRunId: runId }); } catch (error) { return errorResult(`Cannot dismiss run '${runId}': ${error instanceof Error ? error.message : String(error)}`); }
 	const { closed, failures } = result;
-	if (failures.length) return dismissError(`Could not close the pane of run '${runId}': ${failures.join("; ")}`);
+	if (failures.length) return errorResult(`Could not close the pane of run '${runId}': ${failures.join("; ")}`);
 	const resumeHint = stoppedRun(status) ? "" : ` Its session is kept: ${toolCall("subagent_resume", { id: runId, message: FILL_IN })} continues it with its context.`;
 	return {
 		content: [{ type: "text", text: `Closed the pane of run '${runId}'${closed > 1 ? ` (${closed} panes)` : ""}.${resumeHint}` }],

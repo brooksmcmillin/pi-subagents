@@ -4,7 +4,7 @@ Where running subagents show up, how to inspect them, and the files and events t
 
 ## Foreground runs
 
-Foreground runs stream progress in the conversation while they run. They default to a generous 30-minute wall-clock timeout when neither the call nor the selected agent provides a timeout; a global [`timeoutMs`](configuration.md#timeoutms) config replaces that default, and explicit `timeoutMs`/`maxRuntimeMs` and agent defaults win.
+Foreground runs stream progress in the conversation while they run. They default to a generous 30-minute wall-clock timeout when neither the call nor the selected agent provides a timeout; a global [`timeoutMs`](configuration.md#timeoutms) config replaces that default, and a call's `timeoutMs` or the agent's default wins.
 
 A foreground child is a pi session created inside the parent Pi process, not a second `pi` process. A run timeout, tool timeout, interrupt, or stop aborts the child session and disposes it. Detach keeps the session running inside the parent and publishes the same receipt and completion notification as before.
 
@@ -40,6 +40,8 @@ In a terminal that supports [OSC 7501](https://www.superlogical.com/rex/docs/bui
 Run `/subagent-cost` for the parent session's combined parent and child token usage and cost. It includes completed async workflow children when their persisted receipts and metadata remain available. Missing child metadata is reported as unavailable when the receipt identifies that child. If the workflow receipt itself is missing, unreadable, invalid, or non-terminal, affected children can be omitted from the total without an unavailable count, so treat the result as a lower bound when run artifacts are unavailable.
 
 Pi's built-in session totals do not automatically include child usage delivered only by an async completion notification. Those notifications are custom messages, and Pi's public custom-message API does not carry accounted usage. `/subagent-cost` is therefore the supported accounting view for async child usage; do not infer child totals from Pi's footer or `/session` alone. Other extensions can read the same report as data through the in-process RPC `cost` method (see [extension-api.md](extension-api.md#in-process-event-bus-rpc)) instead of scraping the slash output.
+
+On Pi 1.10 and later, `/session` shows subagent spend by model. When a foreground run's result is delivered, and when `subagent_wait` collects an async run's result, pi-subagents records each child's usage in the parent session with Pi's `appendUsage`, under the `provider/model` that ran the child. A later wait on the same run records only what its result adds, such as a final result after a paused one; an unchanged result records nothing again. Only the usage of children with no known `provider/model` stays on the tool result's `usage`, so Pi counts each child once. A foreground run started by a slash command or a prompt-template delegation is recorded the same way. Those results are not tool results, so before this their child usage was missing from `/session`. `details.results`, `totalChildUsage`, progress, usage budgets and `/subagent-cost` still show each child's full usage.
 
 The under-editor async widget gives a short view while work runs. Its expand key follows your Pi keybinding:
 

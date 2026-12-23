@@ -1308,6 +1308,20 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 		assert.equal(mockPi.callCount(), 1);
 	});
 
+	it("counts a scheduled launch in the live session against that session's quota", async () => {
+		mockPi.onCall({ output: "scheduled call completed" });
+		const executor = makeExecutor([makeAgent("echo")], { maxSubagentSpawnsPerSession: 1 }, false, { sessionId: "session-123", count: 0 });
+		const ctx = makeMinimalCtx(tempDir);
+
+		const scheduled = await executor.executeScheduled("scheduled", { agent: "echo", task: "Scheduled call", async: false }, new AbortController().signal, ctx);
+		const live = await executor.execute("live", { agent: "echo", task: "Live call" }, new AbortController().signal, undefined, ctx);
+
+		assert.equal(scheduled.isError, undefined, scheduled.content[0]?.text);
+		assert.equal(live.isError, true);
+		assert.match(live.content[0]?.text ?? "", /Subagent spawn limit reached for this session \(1\/1 used, 1 requested\)/);
+		assert.equal(mockPi.callCount(), 1);
+	});
+
 	it("qualifies inherited nested claims with the generated nested run id", async () => {
 		mockPi.onCall({ output: "nested completed" });
 		const descriptor = createRunFanoutBudget("root-run", 2);
@@ -1633,6 +1647,33 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 		assert.deepEqual(result.usage, { input: 100, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 150, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.001 } });
 	});
 
+	it("records foreground child usage per provider/model and keeps only unattributed usage on the tool result", { skip: !createSubagentExecutor ? "executor not importable" : undefined }, async () => {
+		mockPi.onCall({ output: "attributed", matchArgIncludes: "task-known" });
+		mockPi.onCall({ output: "unattributed", matchArgIncludes: "task-bare", reportedModel: "bare-model" });
+		const records: Array<{ kind: string; provider: string; model: string; usage: { input: number; output: number; cost: { total: number } }; note?: string }> = [];
+		const executor = createSubagentExecutor!({
+			pi: { events: createEventBus(), getSessionName: () => undefined, appendUsage: (record: (typeof records)[number]) => records.push(record) },
+			state: { baseCwd: tempDir, currentSessionId: null, asyncJobs: new Map(), foregroundControls: new Map(), lastForegroundControlId: null },
+			config: {},
+			asyncByDefault: false,
+			tempArtifactsDir: tempDir,
+			getSubagentSessionRoot: () => path.join(tempDir, ".pi/subagents", "sessions"),
+			expandTilde: (value: string) => value,
+			discoverAgents: () => ({ agents: [makeAgent("echo")] }),
+		});
+
+		const result = await executor.execute("per-model-usage", {
+			workflowScript: `return await runs.all([{ key: "known", agent: "echo", task: "task-known", async: false }, { key: "bare", agent: "echo", task: "task-bare", async: false }]);`,
+			async: false,
+		}, new AbortController().signal, undefined, makeMinimalCtx(tempDir));
+
+		assert.equal(result.isError, undefined, result.content[0]?.text);
+		assert.deepEqual(records.map(({ kind, provider, model, usage }) => ({ kind, provider, model, input: usage.input, output: usage.output, cost: usage.cost.total })), [{ kind: "subagent", provider: "mock", model: "test-model", input: 100, output: 50, cost: 0.001 }]);
+		assert.match(records[0]!.note ?? "", /^echo /);
+		assert.deepEqual(result.usage, { input: 100, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 150, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.001 } });
+		assert.deepEqual(result.details.results.map((child) => child.usage.input), [100, 100]);
+	});
+
 	it("ignores stale foreground control notification contexts after reload", { skip: !createSubagentExecutor ? "executor not importable" : undefined }, async () => {
 		mockPi.onCall({
 			jsonl: [
@@ -1706,7 +1747,43 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 			const started = records.find((record) => record.type === "subagent.nested.started");
 			assert.equal(started?.child.model, "openai/gpt-5-mini");
 			assert.equal(started?.child.thinking, "high");
-			assert.deepEqual(started?.child.steps, [{ agent: "echo", status: "running", model: "openai/gpt-5-mini", thinking: "high" }]);
+			assert.deepEqual(started?.child.steps, [{ agent: "echo", status: "running", model: "openai/gpt-5-mini", thinking: "high", sessionFile: result.details.results[0]?.sessionFile }]);
+		} finally {
+			fs.rmSync(path.dirname(route.eventSink), { recursive: true, force: true });
+		}
+	});
+
+	it("names a nested foreground single child's session file from its start", { skip: !createSubagentExecutor ? "executor not importable" : undefined }, async () => {
+		mockPi.onCall({ output: "nested result" });
+		const route = createNestedRoute("root-nested-session-file");
+		try {
+			const executor = makeExecutor([makeAgent("echo")], {}, false, undefined, true, new Map(), undefined, undefined, createEventBus(), undefined, {
+				fanoutChild: true,
+				depth: 1,
+				fast: false,
+				nestedRoute: route,
+				nestedParent: { parentRunId: "parent-run", parentChildIndex: 0, depth: 1, path: [] },
+			});
+
+			const result = await executor.execute(
+				"nested-session-file",
+				{ agent: "echo", task: "Nested task" },
+				new AbortController().signal,
+				undefined,
+				makeMinimalCtx(tempDir),
+			);
+
+			assert.equal(result.isError, undefined);
+			const sessionFile = result.details.results[0]?.sessionFile;
+			assert.ok(sessionFile);
+			const records = fs.readdirSync(route.eventSink)
+				.sort()
+				.flatMap((name) => parseNestedEventRecords(fs.readFileSync(path.join(route.eventSink, name), "utf-8"), route));
+			const started = records.find((record) => record.type === "subagent.nested.started");
+			const completed = records.find((record) => record.type === "subagent.nested.completed");
+			assert.equal(started?.child.sessionFile, sessionFile);
+			assert.equal(started?.child.steps?.[0]?.sessionFile, sessionFile);
+			assert.equal(completed?.child.sessionFile, sessionFile);
 		} finally {
 			fs.rmSync(path.dirname(route.eventSink), { recursive: true, force: true });
 		}
@@ -2711,7 +2788,7 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 	it("does not expose malformed outputSchema compiler text in foreground results", { skip: !createSubagentExecutor ? "executor not importable" : undefined }, async () => {
 		const sentinel = "FOREGROUND_PRIVATE_SCHEMA_SENTINEL";
 		const outputSchema = { type: "string", pattern: `${sentinel}_[invalid` };
-		const validation = await validateStructuredOutputValue(outputSchema, "value");
+		const validation = validateStructuredOutputValue(outputSchema, "value");
 		assert.equal(validation.status, "invalid");
 		if (validation.status !== "invalid") return;
 		assert.match(validation.message, new RegExp(sentinel));
@@ -5187,18 +5264,19 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 
 	for (const reason of ["need_decision", "progress_update"] as const) {
 		it(`foreground timeoutMs ${reason === "need_decision" ? "pauses while a child waits on" : "keeps running through"} contact_supervisor ${reason}`, async () => {
+			// timeoutMs counts from launch, so it must outlast a slow Windows start of the mock child before the question.
 			mockPi.onCall({ steps: [
 				{ delay: 40, jsonl: [{ ...events.toolStart("contact_supervisor", { reason, message: "Question" }), toolCallId: "ask-1" }] },
-				{ delay: 400, jsonl: [{ ...events.toolEnd("contact_supervisor"), toolCallId: "ask-1" }] },
+				{ delay: 3000, jsonl: [{ ...events.toolEnd("contact_supervisor"), toolCallId: "ask-1" }] },
 				{ delay: 40, jsonl: [events.assistantMessage("Done")] },
 			] });
-			const result = await runSync(tempDir, makeAgentConfigs(["worker"]), "worker", "Task", { timeoutMs: 250, acceptance: false });
+			const result = await runSync(tempDir, makeAgentConfigs(["worker"]), "worker", "Task", { timeoutMs: 2000, acceptance: false });
 			if (reason === "need_decision") {
 				assert.equal(result.exitCode, 0, result.error);
 				assert.notEqual(result.timedOut, true);
 			} else {
 				assert.equal(result.timedOut, true);
-				assert.equal(result.error, "Subagent timed out after 250ms.");
+				assert.equal(result.error, "Subagent timed out after 2000ms.");
 			}
 		});
 	}

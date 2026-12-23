@@ -4,6 +4,7 @@ import { runSetupCommand, type SetupCommandOptions, type SetupCommandResult } fr
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { SubagentWorktreeSetupSettings } from "../../agents/agents.ts";
 import { resolveAuthorityDecision, type AuthorityPolicyConfig } from "../../policy/authority.ts";
 import { PROJECT_SUBAGENTS_RELATIVE_DIR } from "../../shared/artifacts.ts";
 import { getAgentDir } from "../../shared/utils.ts";
@@ -109,6 +110,18 @@ interface WorktreeTaskCwdConflict {
 interface WorktreeSetupHookConfig {
 	hookPath: string;
 	timeoutMs?: number;
+	/** The path came from a repository's own `.pi/settings.json`, so it may only name a file inside that repository. */
+	fromProjectSettings?: boolean;
+}
+
+/** The setup hook the settings name, if any. */
+export function worktreeSetupHookConfig(settings: SubagentWorktreeSetupSettings): WorktreeSetupHookConfig | undefined {
+	if (!settings.worktreeSetupHook) return undefined;
+	return {
+		hookPath: settings.worktreeSetupHook,
+		...(settings.worktreeSetupHookTimeoutMs !== undefined ? { timeoutMs: settings.worktreeSetupHookTimeoutMs } : {}),
+		...(settings.worktreeSetupHookFromProject ? { fromProjectSettings: true } : {}),
+	};
 }
 
 export interface CreateWorktreesOptions {
@@ -813,6 +826,9 @@ function resolveWorktreeSetupHook(
 	}
 
 	const expandedHookPath = hookPath.startsWith("~/") ? path.join(os.homedir(), hookPath.slice(2)) : hookPath;
+	if (config.fromProjectSettings && (hookPath.startsWith("~/") || path.isAbsolute(hookPath))) {
+		throw new Error(`worktree setup hook from project settings must be a repo-relative path, got: ${hookPath}`);
+	}
 	let resolvedPath: string;
 	if (path.isAbsolute(expandedHookPath)) {
 		resolvedPath = expandedHookPath;
@@ -827,6 +843,9 @@ function resolveWorktreeSetupHook(
 	}
 	if (fs.statSync(resolvedPath).isDirectory()) {
 		throw new Error(`worktree setup hook must be a file, got directory: ${resolvedPath}`);
+	}
+	if (config.fromProjectSettings && !isPathInside(fs.realpathSync(repoRoot), fs.realpathSync(resolvedPath))) {
+		throw new Error(`worktree setup hook from project settings must stay inside the repository root ${repoRoot}, got: ${resolvedPath}`);
 	}
 
 	return {
@@ -1072,22 +1091,15 @@ function removeSyntheticPath(worktree: WorktreeInfo, syntheticPath: string): voi
 	for (const segment of relative.split(path.sep).slice(0, -1)) {
 		parent = path.join(parent, segment);
 		try {
-			if (!fs.lstatSync(parent).isDirectory()) return;
+			if (!fs.lstatSync(parent, { throwIfNoEntry: false })?.isDirectory()) return;
 		} catch (error) {
-			const code = error && typeof error === "object" && "code" in error ? (error as { code?: unknown }).code : undefined;
-			if (code === "ENOENT" || code === "ENOTDIR") return;
+			if (error instanceof Error && "code" in error && error.code === "ENOTDIR") return;
 			throw error;
 		}
 	}
 
-	let stat: fs.Stats;
-	try {
-		stat = fs.lstatSync(resolved);
-	} catch (error) {
-		const code = error && typeof error === "object" && "code" in error ? (error as { code?: unknown }).code : undefined;
-		if (code === "ENOENT") return;
-		throw error;
-	}
+	const stat = fs.lstatSync(resolved, { throwIfNoEntry: false });
+	if (!stat) return;
 
 	if (stat.isSymbolicLink()) {
 		fs.unlinkSync(resolved);
