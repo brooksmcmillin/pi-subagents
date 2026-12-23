@@ -8,6 +8,12 @@ if [[ -n $unmerged ]]; then
   echo 'Resolve and stage all merge conflicts before validation.' >&2
   exit 1
 fi
+# Mutation snapshots run Git per changed file, so an uncommitted merge times out tests.
+changes=$(git status --porcelain --untracked-files=normal)
+if [[ -n $changes ]]; then
+  echo 'Commit the merge and any fixes locally before validation.' >&2
+  exit 1
+fi
 if [[ $(node -p 'process.versions.node.split(".")[0]') != 24 ]]; then
   echo 'Use Node 24 to match the primary CI jobs.' >&2
   exit 1

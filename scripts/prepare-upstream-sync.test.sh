@@ -80,5 +80,18 @@ for mode in clean conflict; do
     mkdir -p "$fixture/decoy/scripts"
     if (cd "$root" && CDPATH="$fixture/decoy" scripts/check-upstream-sync) 2>error; then exit 1; fi
     grep -F 'Resolve and stage all merge conflicts' error
+    echo resolved > "$root/shared"
+    git -C "$root" add .
+    if "$root/scripts/check-upstream-sync" 2>error; then exit 1; fi
+    grep -F 'Commit the merge' error
+    git -C "$root" commit -qm merge
+    # A committed merge must reach the next gate; the fake Node stops it there.
+    printf '#!/bin/sh\necho 22\n' > "$fixture/node"
+    chmod +x "$fixture/node"
+    if "$root/scripts/check-upstream-sync" 2>error; then exit 1; fi
+    grep -F 'Use Node 24' error
+    touch "$root/untracked"
+    if "$root/scripts/check-upstream-sync" 2>error; then exit 1; fi
+    grep -F 'Commit the merge' error
   fi
 done
