@@ -8,11 +8,11 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { makeAgent, makeMinimalCtx } from "../support/helpers.ts";
-import { findNestedRouteForRootId, nestedRunScope, projectNestedEvents, type NestedRoute } from "../../src/runs/shared/nested-events.ts";
+import { createNestedRoute, writeNestedEvent, findNestedRouteForRootId, nestedRunScope, projectNestedEvents, type NestedRoute } from "../../src/runs/shared/nested-events.ts";
 import type { ChildRuntimeConfig } from "../../src/runs/shared/child-runtime-config.ts";
 import {
 	installAsyncExecutionHooks, available, isAsyncAvailable, executeAsyncSingle, tempDir, mockPi,
-	readAsyncPayload, makeAsyncExecutor, waitForMockPiRuntime, createSubagentExecutor,
+	readAsyncPayload, waitForAsyncState, makeAsyncExecutor, waitForMockPiRuntime, createSubagentExecutor,
 } from "../support/async-execution-fixture.ts";
 import { createEventBus } from "../support/helpers.ts";
 
@@ -61,6 +61,63 @@ async function waitForCompleteDescendant(route: NestedRoute, id: string) {
 
 describe("nested routing through retained resume", { skip: !available ? "pi packages not available" : undefined }, () => {
 	installAsyncExecutionHooks();
+
+	it("resumes a workflow writer beyond the nested display limit exactly once", { timeout: 90_000, skip: !isAsyncAvailable() }, async () => {
+		const ctx = forkCtx("writer");
+		const route = createNestedRoute("writer-owner");
+		const parentRunId = route.rootRunId;
+		const coordinator = createSubagentExecutor!({
+			pi: { events: createEventBus(), getSessionName: () => undefined, sendMessage() {} },
+			state: { baseCwd: tempDir, currentSessionId: null, asyncJobs: new Map(), foregroundControls: new Map(), lastForegroundControlId: null },
+			config: { maxSubagentDepth: 4 }, asyncByDefault: true, tempArtifactsDir: tempDir,
+			getSubagentSessionRoot: () => tempDir, expandTilde: (p: string) => p,
+			discoverAgents: () => ({ agents: [makeAgent("worker")] }), allowMutatingManagementActions: false,
+			childRuntime: { fanoutChild: true, depth: 1, fast: false, nestedRoute: route, nestedParent: { parentRunId, parentChildIndex: 0, depth: 1, path: [{ runId: parentRunId, stepIndex: 0 }] } },
+		});
+		const seed = (id: string, parentStepIndex = 0, state: "complete" | "running" = "complete") => writeNestedEvent(route, {
+			type: state === "running" ? "subagent.nested.updated" : "subagent.nested.completed", ts: Date.now(), parentRunId,
+			child: { id, parentRunId, parentStepIndex, depth: 1, path: [{ runId: parentRunId, stepIndex: parentStepIndex }], state, agent: "worker" },
+		});
+		for (let i = 0; i < 16; i++) seed(`prior-${i}`);
+		projectNestedEvents(route);
+		const workflow = async (key: string, resume?: string) => {
+			const params = { ...(resume ? { resume } : { agent: "worker", context: "fork" }), task: key, output: `${key}.txt`, acceptance: false };
+			const launch = await coordinator.execute(key, { async: true, mission: false, workflowScript: `return await runs.run("writer", ${JSON.stringify(params)});` }, new AbortController().signal, undefined, ctx);
+			assert.ok(launch.details.asyncId, launch.content[0]?.text);
+			return { ...await readAsyncPayload(launch.details.asyncId, 30_000), runId: launch.details.asyncId };
+		};
+		mockPi.onCall({ output: "implemented" });
+		const first = await workflow("implement");
+		assert.equal(first.success, true, first.error);
+		const writer = (await waitForAsyncState(first.runId, (status) => status.state === "complete")).steps?.[0]?.runId;
+		assert.ok(writer);
+		const saturated = projectNestedEvents(route);
+		assert.equal(saturated.children.length, 16);
+		// Simulate the old projector: the writer events are already marked processed.
+		delete saturated.lookupOverflow;
+		fs.writeFileSync(path.join(path.dirname(route.eventSink), "registry.json"), JSON.stringify(saturated));
+		assert.ok(fs.existsSync(path.join(nestedRunScope(parentRunId).asyncDirRoot, writer, "status.json")), writer);
+		const status = await coordinator.execute("inspect", { action: "status", id: writer }, new AbortController().signal, undefined, ctx);
+		assert.equal(status.isError, undefined, status.content[0]?.text);
+		const source = projectNestedEvents(route).lookupOverflow?.find((run) => run.id === writer);
+		assert.ok(source?.sessionFile);
+		seed("active-writer", 0, "running");
+		const active = await coordinator.execute("active", { action: "resume", id: "active-writer", message: "correct", timeoutMs: 5000 }, new AbortController().signal, undefined, ctx);
+		assert.equal(active.isError, true);
+		assert.match(active.content[0]?.text ?? "", /still running/);
+		seed("foreign-writer", 1);
+		for (const id of ["foreign-writer", "unknown-writer"]) assert.match((await workflow(id, id)).error ?? "", /not found/);
+		assert.equal(mockPi.callCount(), 1);
+		mockPi.onCall({ output: "corrected" });
+		const correction = await workflow("correct", writer);
+		assert.equal(correction.success, true, correction.error);
+		const continued = (await waitForAsyncState(correction.runId, (status) => status.state === "complete")).steps?.[0]?.runId;
+		assert.ok(continued && continued !== writer);
+		const resumed = projectNestedEvents(route).lookupOverflow?.find((run) => run.id === continued);
+		assert.equal(resumed?.revivedFrom, writer);
+		assert.equal(resumed?.sessionFile, source.sessionFile);
+		assert.equal(mockPi.callCount(), 2);
+	});
 
 	it("routes a revived top-level child's descendants under its new run id", { timeout: 180_000, skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
 		const agents = [makeAgent("worker", { tools: ["read", "subagent"] })];
