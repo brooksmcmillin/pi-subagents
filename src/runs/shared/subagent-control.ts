@@ -15,6 +15,15 @@ const CONTROL_EVENT_TYPES: ControlEventType[] = ["active_long_running", "needs_a
 const CONTROL_NOTIFICATION_CHANNELS: ControlNotificationChannel[] = ["event", "async", "intercom"];
 const DEFAULT_NOTIFY_ON: ControlEventType[] = ["active_long_running", "needs_attention"];
 export const CHECK_IN_INTERVAL_MS = 30 * 60_000;
+
+export function nextCheckInMarker(now: number, baseAt: number, previous: number | undefined, intervalMs: number, byRunAge: boolean): number | undefined {
+	if (byRunAge) {
+		// Preserve elapsed-runtime boundaries even when a timer fires late.
+		const boundary = baseAt + Math.floor((now - baseAt) / intervalMs) * intervalMs;
+		return boundary > (previous ?? baseAt) ? boundary : undefined;
+	}
+	return now - Math.max(baseAt, previous ?? baseAt) >= intervalMs ? now : undefined;
+}
 // Matches the 60-character command preview the runners store for an open tool call, so a notice grows by at most one short line.
 const CONTROL_TOOL_ARGS_PREVIEW_CHARS = 60;
 
@@ -199,7 +208,7 @@ export function controlNotificationKey(event: ControlEvent, childIntercomTarget?
 	const childKey = childIntercomTarget ?? (event.index === undefined ? event.runId : `${event.runId}:${event.index}`);
 	const contextHash = createHash("sha256").update(formatControlNudge(event)).digest("hex").slice(0, 8);
 	const perCall = event.reason === "tool_open_threshold" || event.reason === "supervisor_request";
-	const callKey = perCall && event.toolCallId ? `:${event.toolCallId}` : event.reason === "check_in" ? `:${event.elapsedMs ?? event.ts}` : "";
+	const callKey = perCall && event.toolCallId ? `:${event.toolCallId}` : event.reason === "check_in" ? `:${event.ts}` : "";
 	return `${childKey}:${event.type}:${event.reason ?? "idle"}${callKey}:${contextHash}`;
 }
 
@@ -236,7 +245,11 @@ export function formatControlNudge(event: ControlEvent): string {
 export function formatControlNoticeMessage(event: ControlEvent, childIntercomTarget?: string): string {
 	if (event.reason === "check_in") {
 		const id = event.runId.slice(0, 8);
-		return `${event.agent} ${id} has been running ${Math.round((event.elapsedMs ?? 0) / 60_000)} min. Check it: ${toolCall("subagent_status", { id })}; steer or stop it if it's stuck.`;
+		const prefix = `${event.agent} `;
+		const message = event.message.startsWith(prefix)
+			? `${event.agent} ${id} ${event.message.slice(prefix.length)}`
+			: `Run ${id}: ${event.message}`;
+		return `${message}. Check it: ${toolCall("subagent_status", { id })}; steer or stop it if it's stuck.`;
 	}
 	const runTarget = event.runId;
 	const nudgeMessage = formatControlNudge(event);
