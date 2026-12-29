@@ -4,6 +4,7 @@ Record fork-only changes here going forward. See [upstream release notes](CHANGE
 
 ## Unreleased
 
+- Wake parent sessions after 30 minutes of native child inactivity instead of every 30 minutes of runtime.
 - Add local helpers to prepare a pinned upstream merge, flag overlapping changes and run validation.
 - Require a committed merge before `scripts/check-upstream-sync` runs, avoiding false test timeouts from uncommitted files.
 - Document how to integrate upstream `main` and check fork-specific behavior before delivery.

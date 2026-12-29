@@ -58,6 +58,7 @@ import {
 } from "../../shared/types.ts";
 import {
 	CHECK_IN_INTERVAL_MS,
+	nextCheckInMarker,
 	DEFAULT_CONTROL_CONFIG,
 	buildControlEvent,
 	deriveActivityState,
@@ -2917,15 +2918,18 @@ export async function runSubagent(
 	};
 	const steeringMarkerPath = (requestId: string): string => path.join(asyncDir, "control", "steer-recovery", `${Buffer.from(requestId).toString("base64url")}.json`);
 	const checkInAfterMs = controlConfig.checkInAfterMs ?? CHECK_IN_INTERVAL_MS;
-	const checkInsSent = new Map<number, number>();
-	const maybeEmitCheckIn = (flatIndex: number, now: number): void => {
-		if (config.deadlineAt !== undefined || config.timeoutMs !== undefined || statusStepConfigs[flatIndex]?.timeoutMs !== undefined) return;
-		const step = statusPayload.steps[flatIndex];
-		if (!step || step.status !== "running") return;
-		const elapsedMs = Math.max(0, now - (step.startedAt ?? overallStartTime));
-		const due = Math.floor(elapsedMs / checkInAfterMs);
-		if (due <= (checkInsSent.get(flatIndex) ?? 0)) return;
-		checkInsSent.set(flatIndex, due);
+	const lastCheckInMarker = new WeakMap<(typeof statusPayload.steps)[number], number>();
+	const maybeEmitCheckIn = (step: (typeof statusPayload.steps)[number], flatIndex: number, now: number, lastActivityAt: number): void => {
+		const stepConfig = statusStepConfigs[flatIndex];
+		if (config.deadlineAt !== undefined || config.timeoutMs !== undefined || stepConfig?.timeoutMs !== undefined) return;
+		// An import waits for another run's result without observing its live child events.
+		const byRunAge = Boolean(stepConfig?.importAsyncRoot) || (stepConfig?.runner !== undefined && stepConfig.runner.type !== "pi");
+		const baseAt = byRunAge ? step.startedAt ?? overallStartTime : lastActivityAt;
+		const marker = nextCheckInMarker(now, baseAt, lastCheckInMarker.get(step), checkInAfterMs, byRunAge);
+		if (marker === undefined) return;
+		lastCheckInMarker.set(step, marker);
+		const elapsedMs = now - baseAt;
+		const minutes = elapsedMs / 60_000;
 		appendControlEvent(buildControlEvent({
 			type: "active_long_running",
 			to: step.activityState ?? "active_long_running",
@@ -2933,7 +2937,9 @@ export async function runSubagent(
 			agent: step.agent,
 			index: flatIndex,
 			ts: now,
-			message: `${step.agent} has been running ${Math.round(elapsedMs / 60_000)} min`,
+			message: byRunAge
+				? `${step.agent} has been running ${Math.round(minutes)} min`
+				: `${step.agent} has shown no activity for ${Math.floor(minutes)} min`,
 			reason: "check_in",
 			elapsedMs,
 		}));
@@ -3368,8 +3374,8 @@ export async function runSubagent(
 		for (let index = 0; index < statusPayload.steps.length; index++) {
 			const step = statusPayload.steps[index]!;
 			if (step.status !== "running") continue;
-			maybeEmitCheckIn(index, now);
 			const lastActivityAt = stepOutputActivityAt(index);
+			maybeEmitCheckIn(step, index, now, lastActivityAt);
 			runLastActivityAt = Math.max(runLastActivityAt, lastActivityAt);
 			if (step.lastActivityAt !== lastActivityAt) {
 				step.lastActivityAt = lastActivityAt;

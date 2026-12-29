@@ -1406,7 +1406,10 @@ setTimeout(() => process.exit(90), 15000).unref();
 				continue;
 			}
 			assert.ok(checkIns.length >= 2, `expected repeated check-ins, got ${checkIns.length}`);
-			for (const row of checkIns) assert.match(row.noticeText, new RegExp(`^worker ${escapeRegExp(id.slice(0, 8))} has been running \\d+ min\\. Check it: subagent_status\\(\\{id:"${escapeRegExp(id.slice(0, 8))}"\\}\\); steer or stop it if it's stuck\\.$`));
+			for (const row of checkIns) {
+				assert.match(row.noticeText, /no activity/);
+				assert.ok(row.noticeText.includes(`subagent_status({id:"${id.slice(0, 8)}"})`));
+			}
 		}
 	});
 
