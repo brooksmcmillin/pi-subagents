@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import * as fs from "node:fs";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import * as path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import type { AsyncJobState, SubagentState } from "../../src/shared/types.ts";
 import {
 	buildNestedRouteIndex,
+	findNestedRunMatchesById,
 	createNestedRoute,
 	hasLiveNestedDescendants,
 	nestedSummaryFromAsyncStatus,
@@ -479,6 +481,107 @@ describe("nested event parsing and projection", () => {
 });
 
 describe("nested session-name projection", () => {
+	it("recovers scoped descendants from the retained cursor and evicts old overflow without changing display", (t) => {
+		const route = trackRoute();
+		let ts = 0;
+		const emit = (id: string, parentRunId = route.rootRunId, state: "running" | "complete" = "complete") => {
+			writeNestedEvent(route, { type: state === "running" ? "subagent.nested.updated" : "subagent.nested.completed", ts: ++ts, parentRunId, child: child(id, state, ts, parentRunId) });
+		};
+		for (let i = 0; i < 16; i++) emit(`visible-${i}`);
+		for (let i = 0; i < 17; i++) emit(`nested-${i}`, "visible-0");
+		emit("coordinator");
+		for (const id of ["writer-a", "writer-b"]) {
+			emit(id, "coordinator", "running");
+			emit(id, "coordinator");
+		}
+		const registry = projectNestedEvents(route);
+		const visible = registry.children.map((run) => run.id);
+		delete registry.lookupOverflow;
+		fs.writeFileSync(path.join(path.dirname(route.eventSink), "registry.json"), JSON.stringify(registry));
+		const stat = fs.statSync;
+		const failure = t.mock.method(fs, "statSync", (...args: Parameters<typeof stat>) => {
+			if (String(args[0]).startsWith(route.eventSink + path.sep)) throw new Error("temporary event read failure");
+			return stat(...args);
+		});
+		try {
+			syncBuiltinESMExports();
+			assert.deepEqual(projectNestedEvents(route).lookupOverflow, []);
+		} finally {
+			failure.mock.restore();
+			syncBuiltinESMExports();
+		}
+		const lookup = (id: string, parentRunId: string) => findNestedRunMatchesById(id, { scope: { routes: [route], descendantOf: [{ parentRunId }] } });
+		for (const id of ["writer-a", "writer-b"]) {
+			assert.equal(lookup(id, "coordinator")[0]?.run.state, "complete");
+			assert.deepEqual(lookup(id, "sibling"), []);
+		}
+		assert.equal(lookup("nested-16", "visible-0")[0]?.run.state, "complete");
+		assert.equal(lookup("nested-16", route.rootRunId).length, 1);
+		assert.deepEqual(lookup("nested-16", "visible-1"), []);
+		assert.equal(lookup("writer-a", route.rootRunId).length, 1);
+		for (let i = 0; i < 17; i++) emit(`recent-${i}`);
+		projectNestedEvents(route);
+		const reloaded = projectNestedEvents(route);
+		assert.deepEqual(reloaded.children.map((run) => run.id), visible);
+		assert.equal(reloaded.lookupOverflow?.length, 16);
+		assert.deepEqual(lookup("recent-0", route.rootRunId), []);
+		assert.equal(lookup("recent-16", route.rootRunId).length, 1);
+		assert.deepEqual(lookup("coordinator", route.rootRunId), []);
+		emit("early-writer", "late-parent", "running");
+		projectNestedEvents(route);
+		emit("late-parent", "visible-1");
+		emit("early-writer", "late-parent");
+		projectNestedEvents(route);
+		assert.deepEqual(lookup("early-writer", "late-parent").map(({ run }) => run.state), ["complete"]);
+		const legacy = projectNestedEvents(route);
+		delete legacy.lookupOverflow;
+		fs.writeFileSync(path.join(path.dirname(route.eventSink), "registry.json"), JSON.stringify(legacy));
+		assert.deepEqual(lookup("early-writer", "late-parent").map(({ run }) => run.state), ["complete"]);
+		emit("after-eviction", "coordinator");
+		projectNestedEvents(route);
+		assert.equal(lookup("after-eviction", "coordinator").length, 1);
+		assert.deepEqual(lookup("after-eviction", "sibling"), []);
+	});
+
+	it("keeps a single current root fallback when recovering its overflow parent", () => {
+		const route = trackRoute();
+		let ts = 0;
+		const emit = (id: string, parentRunId: string, state: "running" | "complete" = "complete") => {
+			writeNestedEvent(route, { type: state === "running" ? "subagent.nested.updated" : "subagent.nested.completed", ts: ++ts, parentRunId, child: { ...child(id, state, ts, parentRunId), ...(state === "complete" ? { sessionFile: `${id}.jsonl` } : {}) } });
+		};
+		emit("early", "delayed", "running");
+		emit("delayed", route.rootRunId);
+		for (let i = 0; i < 16; i++) emit(`sibling-${i}`, "delayed");
+		emit("early", "delayed");
+		projectNestedEvents(route);
+		const early = findNestedRunMatchesById("early", { scope: { routes: [route], descendantOf: [{ parentRunId: "delayed" }] } });
+		assert.deepEqual(early.map(({ run }) => run.state), ["complete"]);
+		const fromRoot = (parentStepIndex: number) => findNestedRunMatchesById("early", { scope: { routes: [route], descendantOf: [{ parentRunId: route.rootRunId, parentStepIndex }] } });
+		assert.deepEqual(fromRoot(1).map(({ run }) => run.state), ["complete"]);
+		assert.deepEqual(fromRoot(0), []);
+		const stale = projectNestedEvents(route);
+		delete stale.lookupOverflow;
+		stale.children[0] = child("early", "running", 1, "delayed");
+		fs.writeFileSync(path.join(path.dirname(route.eventSink), "registry.json"), JSON.stringify(stale));
+		projectNestedEvents(route);
+		assert.deepEqual(fromRoot(1).map(({ run }) => [run.state, run.sessionFile]), [["complete", "early.jsonl"]]);
+		assert.deepEqual(fromRoot(0), []);
+		emit("visible", route.rootRunId);
+		for (let i = 0; i < 17; i++) emit(`coordinator-${i}`, "visible");
+		emit("fallback", "coordinator-16", "running");
+		const registry = projectNestedEvents(route);
+		assert.ok(registry.children.some((run) => run.id === "fallback"));
+		delete registry.lookupOverflow;
+		fs.writeFileSync(path.join(path.dirname(route.eventSink), "registry.json"), JSON.stringify(registry));
+		const lookup = (parentRunId: string) => findNestedRunMatchesById("fallback", { scope: { routes: [route], descendantOf: [{ parentRunId }] } }).map(({ run }) => run.state);
+		for (const parent of ["coordinator-16", "visible", route.rootRunId]) assert.deepEqual(lookup(parent), ["running"]);
+		assert.deepEqual(lookup("coordinator-15"), []);
+		emit("fallback", "coordinator-16");
+		projectNestedEvents(route);
+		for (const parent of ["coordinator-16", "visible", route.rootRunId]) assert.deepEqual(lookup(parent), ["complete"]);
+		assert.deepEqual(lookup("coordinator-15"), []);
+	});
+
 	it("keeps bounded root and step session names from async status", () => {
 		const summary = nestedSummaryFromAsyncStatus({
 			runId: "child-run",

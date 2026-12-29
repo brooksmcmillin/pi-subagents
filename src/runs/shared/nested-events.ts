@@ -72,6 +72,7 @@ export interface NestedRegistry {
 	updatedAt: number;
 	children: NestedRunSummary[];
 	processedEvents: string[];
+	lookupOverflow?: NestedRunSummary[];
 }
 
 export function isSafeNestedId(value: unknown): value is string {
@@ -505,18 +506,27 @@ function mergeSummary(existing: NestedRunSummary | undefined, event: NestedEvent
 	};
 }
 
-function attachChild(children: NestedRunSummary[], event: NestedEventRecord): NestedRunSummary[] {
+// An undefined result means the display page was full, including at the root fallback.
+function attachChild(children: NestedRunSummary[], event: NestedEventRecord): NestedRunSummary[] | undefined {
+	// A fallback placed before its parent arrived keeps its original slot.
+	const rootIndex = children.findIndex((child) => child.id === event.child.id);
+	if (rootIndex >= 0) return children.map((child, index) => index === rootIndex ? mergeSummary(child, event) : child);
 	let updated = false;
+	let full = false;
 	const walk = (items: NestedRunSummary[]): NestedRunSummary[] => items.map((item) => {
 		if (item.id === event.parentRunId) {
 			const existingChildren = item.children ?? [];
 			const childIndex = existingChildren.findIndex((child) => child.id === event.child.id);
+			if (childIndex < 0 && existingChildren.length >= MAX_CHILDREN) {
+				full = true;
+				return item;
+			}
 			const nextChild = mergeSummary(childIndex >= 0 ? existingChildren[childIndex] : undefined, event);
 			const nextChildren = childIndex >= 0
 				? existingChildren.map((child, index) => index === childIndex ? nextChild : child)
 				: [...existingChildren, nextChild];
 			updated = true;
-			return { ...item, children: nextChildren.slice(0, MAX_CHILDREN), lastUpdate: Math.max(item.lastUpdate ?? 0, event.ts) };
+			return { ...item, children: nextChildren, lastUpdate: Math.max(item.lastUpdate ?? 0, event.ts) };
 		}
 		if (!item.children?.length) return item;
 		const nextChildren = walk(item.children);
@@ -524,19 +534,27 @@ function attachChild(children: NestedRunSummary[], event: NestedEventRecord): Ne
 	});
 	const next = walk(children);
 	if (updated) return next;
-	const childIndex = next.findIndex((child) => child.id === event.child.id);
-	const nextChild = mergeSummary(childIndex >= 0 ? next[childIndex] : undefined, event);
-	return childIndex >= 0
-		? next.map((child, index) => index === childIndex ? nextChild : child)
-		: [...next, nextChild].slice(0, MAX_CHILDREN);
+	if (full || next.length >= MAX_CHILDREN) return undefined;
+	return [...next, mergeSummary(undefined, event)];
 }
 
-export function applyNestedEvent(registry: NestedRegistry, event: NestedEventRecord): NestedRegistry {
+function projectEvent(registry: NestedRegistry, event: NestedEventRecord, replay: boolean): NestedRegistry {
+	// Keep updates in the same window even if a delayed parent is now visible.
+	const recent = registry.lookupOverflow ?? [];
+	const previous = recent.find((child) => child.id === event.child.id);
+	if (!previous && !replay) {
+		const children = attachChild(registry.children, event);
+		if (children) return { ...registry, children, updatedAt: Math.max(registry.updatedAt, event.ts) };
+	}
 	return {
 		...registry,
 		updatedAt: Math.max(registry.updatedAt, event.ts),
-		children: attachChild(registry.children, event),
+		lookupOverflow: [...recent.filter((child) => child !== previous), mergeSummary(previous, event)].slice(-MAX_CHILDREN),
 	};
+}
+
+export function applyNestedEvent(registry: NestedRegistry, event: NestedEventRecord): NestedRegistry {
+	return projectEvent(registry, event, false);
 }
 
 function registryPath(route: NestedRoute): string {
@@ -692,7 +710,25 @@ export function findNestedRunMatchesById(id: string, options: { prefix?: boolean
 	for (const route of options.scope?.routes ?? listNestedRoutes()) {
 		try {
 			const registry = projectNestedEvents(route);
-			for (const run of collectScopedNestedRuns(registry.children, options.scope?.descendantOf)) {
+			const roots = registry.lookupOverflow?.length ? [...registry.children, ...registry.lookupOverflow] : registry.children;
+			const runs = collectScopedNestedRuns(roots, options.scope?.descendantOf);
+			if (options.scope?.descendantOf) {
+				// Both overflow and display fallback entries can be detached from their parent.
+				// Follow only parents already reached through this route's scoped roots.
+				const authorized = new Set(runs.map((run) => run.id));
+				let before: number;
+				do {
+					before = authorized.size;
+					for (const child of roots) {
+						if (authorized.has(child.id) || !authorized.has(child.parentRunId)) continue;
+						for (const run of collectNestedRuns([child])) {
+							authorized.add(run.id);
+							runs.push(run);
+						}
+					}
+				} while (authorized.size > before);
+			}
+			for (const run of runs) {
 				if (options.prefix ? run.id.startsWith(id) : run.id === id) matches.push({ rootRunId: route.rootRunId, route, run });
 			}
 		} catch {
@@ -715,6 +751,7 @@ export function readNestedRegistry(route: NestedRoute): NestedRegistry {
 			rootRunId: route.rootRunId,
 			updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : 0,
 			children: Array.isArray(parsed.children) ? parsed.children.map((child) => sanitizeSummary(child)).filter((child): child is NestedRunSummary => Boolean(child)) : [],
+			...(Array.isArray(parsed.lookupOverflow) ? { lookupOverflow: parsed.lookupOverflow.slice(-MAX_CHILDREN).map((child) => sanitizeSummary(child)).filter((child): child is NestedRunSummary => Boolean(child)) } : {}),
 			processedEvents: Array.isArray(parsed.processedEvents) ? parsed.processedEvents.filter((item): item is string => typeof item === "string") : [],
 		};
 	} catch (error) {
@@ -727,15 +764,24 @@ export function projectNestedEvents(route: NestedRoute): NestedRegistry {
 	validateRoute(route);
 	let registry = readNestedRegistry(route);
 	const seen = new Set(registry.processedEvents);
-	let changed = false;
+	// Older saturated registries advanced the cursor even for dropped children. Rebuild
+	// only the lookup window once, from validated records still inside that cursor.
+	const recover = !registry.lookupOverflow && (registry.children.length >= MAX_CHILDREN || collectNestedRuns(registry.children).some((run) => (run.children?.length ?? 0) >= MAX_CHILDREN));
+	const displayed = recover ? new Set(collectNestedRuns(registry.children).map((child) => child.id)) : undefined;
+	if (recover) registry.lookupOverflow = [];
+	let retryRecovery = false;
+	let changed = recover;
 	let entries: string[] = [];
 	try {
 		entries = fs.readdirSync(route.eventSink).filter((entry) => entry.endsWith(".json") || entry.endsWith(".jsonl")).sort();
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 	}
+	// Restore the old snapshot before processing newly arrived files, even with earlier timestamps.
+	if (recover) entries.sort((a, b) => Number(seen.has(b)) - Number(seen.has(a)));
 	for (const entry of entries) {
-		if (seen.has(entry)) continue;
+		const replay = seen.has(entry);
+		if (replay && !recover) continue;
 		const eventPath = path.join(route.eventSink, entry);
 		if (!containedPath(route.eventSink, eventPath)) continue;
 		let content: string;
@@ -744,18 +790,30 @@ export function projectNestedEvents(route: NestedRoute): NestedRegistry {
 			if (!stat.isFile() || stat.size > MAX_EVENT_BYTES) continue;
 			content = fs.readFileSync(eventPath, "utf-8");
 		} catch {
+			if (replay) retryRecovery = true;
 			continue;
 		}
 		const records = parseNestedEventRecords(content, route);
 		if (records.length === 0) continue;
 		for (const event of records) {
-			registry = applyNestedEvent(registry, event);
+			if (replay && displayed?.has(event.child.id)) {
+				// The old projector could drop completion under a full parent after placing
+				// the start at the root. Refresh that slot without changing membership.
+				const fallback = registry.children.find((run) => run.id === event.child.id && run.parentRunId !== route.rootRunId);
+				if (fallback && fallback.parentRunId === event.child.parentRunId && fallback.parentStepIndex === event.child.parentStepIndex) {
+					registry = applyNestedEvent(registry, event);
+				}
+				continue;
+			}
+			registry = projectEvent(registry, event, replay);
 			changed = true;
 		}
 		seen.add(entry);
 		changed = true;
 	}
-	if (changed) {
+	// Serve available results, but don't commit a partial backfill or prune its input.
+	if (changed && !retryRecovery) {
+		registry.lookupOverflow ??= [];
 		const processedEvents = [...seen];
 		const retainedEvents = processedEvents.slice(-1000);
 		const evictedEvents = processedEvents.slice(0, -1000);
